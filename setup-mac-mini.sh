@@ -730,13 +730,21 @@ autologin_on() {
   [ "$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2> /dev/null)" = agent ] &&
     [ -e /etc/kcpassword ]
 }
-if ! autologin_on; then
-  ask "Turning on automatic login for agent. Please enter agent's password:"
-  sudo sysadminctl -autologin set -userName agent -password -
-  if autologin_on; then
-    ok "Automatic login is on, from the next restart"
-  else
-    warn "Automatic login failed: please run this script again from Terminal on the mini's screen, over Screen Sharing"
+if autologin_on; then
+  :
+elif [ "$(launchctl managername)" != Aqua ]; then
+  # Over SSH, or in a tmux started over SSH, sysadminctl fails with SACSetAutoLoginPassword error:22
+  warn "Automatic login for agent is off. Only a run from Terminal on the mini's screen, over Screen Sharing, can turn
+  it on: until then, after a restart agent's desktop session waits for someone to log in"
+else
+  prompt answer "Turn on automatic login for agent? It needs agent's current password. [y/N]"
+  if [[ $answer == [yY]* ]]; then
+    sudo sysadminctl -autologin set -userName agent -password -
+    if autologin_on; then
+      ok "Automatic login is on, from the next restart"
+    else
+      warn "Automatic login failed: please check agent's password and run this script again"
+    fi
   fi
 fi
 

@@ -267,11 +267,12 @@ Two scripts from the dotfiles do most of the work, from `<you>`: `setup.sh` (ste
   Leave "Allow full disk access for remote users" off.
 - **Script:** Screen Sharing is on, for "Only these users": `<you>`. From the MacBook, `open vnc://mini` (or
   `vnc://mini.<tailnet>.ts.net`) and log in as `<you>`; the Screen Sharing app keeps it in its list. It also answers on the home network, since macOS can't limit it to the tailnet.
-- **Script:** automatic login logs `agent` in at boot, and asks for its password once. It starts the GUI session's
-  services, like `gputoolsserviced`, which gpudebug needs, for `agent`'s chats: `<you>` has no GUI session then, so
-  gpudebug works only as `agent`. With nobody logged in at the screen, macOS's audio service, `audiomxd`, loops on
-  `configd` and keeps a CPU core busy. It needs FileVault off. The cost is that anyone who plugs a keyboard and a
-  display into the mini gets `agent`'s session.
+- **Script:** automatic login logs `agent` in at boot. macOS saves `agent`'s password for it only from a desktop
+  session, so run the script once from Terminal on the mini's screen, over Screen Sharing, and answer `y`: over SSH it
+  skips this with a warning. It starts the GUI session's services, like `gputoolsserviced`, which gpudebug needs, for
+  `agent`'s chats: `<you>` has no GUI session then, so gpudebug works only as `agent`. With nobody logged in at the
+  screen, macOS's audio service, `audiomxd`, loops on `configd` and keeps a CPU core busy. It needs FileVault off. The
+  cost is that anyone who plugs a keyboard and a display into the mini gets `agent`'s session.
 - **Ethernet:** connect the mini by cable if you can, it's steadier than Wi-Fi. **Script:** Wi-Fi stays on either
   way, for Find My.
 - **For running it from afar:** plug the mini into a smart plug you can switch from your phone, and set the plug to
