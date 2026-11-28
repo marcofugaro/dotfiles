@@ -280,8 +280,9 @@ EOF
   fi
 fi
 
-# Publish the dev servers on ports 5173–5180, one per repo, to the tailnet only, each at https://<mini>:<port>
-for port in {5173..5180}; do
+# Publish the dev servers on ports 5173–5180, one per repo, and their index on 5000, to the tailnet only, each at
+# https://<mini>:<port>
+for port in 5000 {5173..5180}; do
   sudo tailscale serve --bg --https="$port" "$port"
 done
 
@@ -545,11 +546,16 @@ tmux_selection | as_agent tee -a /Users/agent/.tmux.conf > /dev/null
 # A running tmux reads its config only when it starts
 as_agent zsh -lc 'tmux source-file ~/.tmux.conf' &> /dev/null
 
+# The page at https://<mini>:5000 that lists the running dev servers, restarted if it's running so it serves this copy
+sudo install -o agent -g staff -m 644 servers-index.mjs /Users/agent/servers-index.mjs
+as_agent zsh -lc "tmux respawn-window -k -t '=servers:index'" &> /dev/null
+
 # Starts Claude and the listed dev servers in tmux unless they're running, launchd runs it at boot and every 3 minutes
 as_agent mkdir -p /Users/agent/Code
 as_agent tee /Users/agent/mini-up.sh > /dev/null <<'EOF'
 #!/bin/zsh -l
-# Starts the main chat in tmux, and each listed repo's dev server in a window named after it, unless running.
+# Starts the main chat in the tmux session main, and in the session servers the index of the dev servers and each
+# listed repo's dev server in a window named after it, unless running.
 # launchd runs it at boot and every 3 minutes; you can also run it yourself: zsh -l ~/mini-up.sh
 cd ~/Code || exit 1
 
@@ -561,27 +567,31 @@ until curl -sS -m 5 -o /dev/null https://api.anthropic.com; do
   sleep 10
 done
 
-# Open a window in the main session, unless one with that name is there
+# Open a window in a session, unless one with that name is there: start <session> <window> <folder> <command>
 start() {
-  # main was closed while a view kept its windows: it takes them back
-  if ! tmux has-session -t '=main' 2>/dev/null &&
-    tmux list-sessions -F '#{session_group}' 2>/dev/null | grep -qxF main; then
-    tmux new-session -d -s main -t main -c ~/Code 2>/dev/null
-  fi
-  if ! tmux has-session -t '=main' 2>/dev/null; then
-    tmux new-session -d -s main -n "$1" -c "$2" "$3"
-  elif ! tmux list-windows -t '=main' -F '#W' | grep -qxF "$1"; then
-    tmux new-window -d -t '=main:' -n "$1" -c "$2" "$3"
+  if ! tmux has-session -t "=$1" 2>/dev/null; then
+    tmux new-session -d -s "$1" -n "$2" -c "$3" "$4"
+  elif ! tmux list-windows -t "=$1" -F '#W' | grep -qxF "$2"; then
+    tmux new-window -d -t "=$1:" -n "$2" -c "$3" "$4"
   fi
 }
 
-start claude ~/Code "$HOME/.local/bin/claude -n main"
+# main was closed while a view kept its windows: it takes them back
+if ! tmux has-session -t '=main' 2>/dev/null &&
+  tmux list-sessions -F '#{session_group}' 2>/dev/null | grep -qxF main; then
+  tmux new-session -d -s main -t main -c ~/Code 2>/dev/null
+fi
+start main claude ~/Code "$HOME/.local/bin/claude -n main"
+
+# The dev servers run in the session servers, out of the tabs. Its window index lists them at https://<mini>:5000,
+# and moves there those opened among the tabs
+start servers index ~ "node ~/servers-index.mjs"
 # Repos whose dev server is kept running
 serve=(vibecoding-playground)
 for dir in ~/Code/*(/N); do
   (( ${serve[(Ie)${dir:t}]} )) || continue
   if grep -q '"dev":' "$dir/package.json" 2>/dev/null; then
-    start "${dir:t}" "$dir" "npm run dev"
+    start servers "${dir:t}" "$dir" "npm run dev"
   fi
 done
 EOF

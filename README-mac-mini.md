@@ -125,7 +125,8 @@ M4 base model rose from €729 at launch to €979.
   overlap.
 - **Seeing results:** on the MacBook, VS Code forwards the dev servers' ports to `localhost`, so WebGPU works in Chrome.
   On the phone, `tailscale serve` publishes each dev server at `https://mini.<tailnet>.ts.net:<port>`, an address only
-  your devices can reach (WebGPU needs HTTPS or localhost).
+  your devices can reach (WebGPU needs HTTPS or localhost). `https://mini.<tailnet>.ts.net:5000` lists the running
+  ones, with links.
 - **From your other home:** the same apps and commands. Tailscale connects your devices to the mini over the internet,
   directly when it can and through Tailscale's relays when it can't, which is slower but still works. The lamp stays at
   the main home; elsewhere, the phone notifications do its job.
@@ -300,14 +301,14 @@ Download the dotfiles as a zip (see [README.md](README.md)), unzip them, and in 
    - **DNS:** turn on MagicDNS and HTTPS certificates.
    - **Settings → Device management:** turn on device approval, so new devices need your OK.
    - **Access controls:** replace the default allow-all policy with this one. Your devices can reach the mini, but the
-     mini can't reach them. Port 22 is SSH, 5900 is Screen Sharing, 5173–5180 are the dev servers, and the UDP range
-     is Mosh.
+     mini can't reach them. Port 22 is SSH, 5900 is Screen Sharing, 5173–5180 are the dev servers, 5000 is their
+     index, and the UDP range is Mosh.
      ```json
      {
        "tagOwners": { "tag:mini": ["autogroup:owner", "autogroup:admin"] },
        "grants": [
          { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"] },
-         { "src": ["autogroup:member"], "dst": ["tag:mini"], "ip": ["tcp:22", "tcp:5900", "tcp:5173-5180", "udp:60000-61000"] }
+         { "src": ["autogroup:member"], "dst": ["tag:mini"], "ip": ["tcp:22", "tcp:5900", "tcp:5000", "tcp:5173-5180", "udp:60000-61000"] }
        ]
      }
      ```
@@ -368,7 +369,7 @@ github.com/login/device on the phone or the MacBook, enter the code it shows and
 ### 8. The repos
 
 **Script:** `setup-mac-mini.sh` asks which repos to clone, then for each one clones it as `agent` into `~/Code`, runs
-`npm ci`, and starts its dev server in a tmux window named after the repo (step 10). To add repos later, run
+`npm ci`, and starts its dev server in tmux, out of the tabs (step 10). To add repos later, run
 `./setup-mac-mini.sh` again.
 - If the repo has GPU tests, run them once through its lock over SSH, from the MacBook:
   `ssh mini 'cd ~/Code/<repo> && node scripts/gpu-lock.js -- npm test'`. It's the real check that SSH sessions get the
@@ -422,17 +423,20 @@ From then on the two copies drift apart; treat the mini's as the main one.
 ### 10. Claude in the terminal
 
 Every Claude chat you open in a terminal lives on the mini, as `agent`, in the tmux session `main`: one window per
-chat, next to the dev servers. Each device gets its own view of that session: the MacBook and the phone see the same
-chats, but each picks which one to show, so you can start a chat on one and check it, or answer it, on the other. The
-chats keep running when you disconnect. Background chats, further down, and chats in VS Code's panel have no window.
+chat. The dev servers run in the session `servers`, out of the tabs. Each device gets its own view of `main`: the
+MacBook and the phone see the same chats, but each picks which one to show, so you can start a chat on one and check
+it, or answer it, on the other. The chats keep running when you disconnect. Background chats, further down, and
+chats in VS Code's panel have no window.
 
 **Script:** for `agent`, `setup-mac-mini.sh` sets up:
-- `~/mini-up.sh`, which waits for the internet, then starts the main chat in the window `claude`, in `~/Code`, and
-  the dev server of each repo in its `serve=(...)` list in a window named after the repo, skipping what's already
-  running. A launchd job runs it as `agent` at every boot and every 3 minutes after, so the main chat or a listed dev
-  server that stops comes back. It runs in `agent`'s login context, where tmux and its chats reach the services of
-  its GUI session, like `gputoolsserviced`. To stop a dev server for good, take its repo off the list in
-  `setup-mac-mini.sh` and close its window. You can also run it yourself: `zsh -l ~/mini-up.sh`.
+- `~/mini-up.sh`, which waits for the internet, then starts the main chat in the window `claude`, in `~/Code`, and in
+  the session `servers` the index of the dev servers and the dev server of each repo in its `serve=(...)` list, in a
+  window named after the repo, skipping what's already running. The index also moves there, within seconds, a dev
+  server opened among the tabs. A launchd job runs it as `agent` at every boot and every 3 minutes after, so the main
+  chat or a listed dev server that stops comes back. It runs in `agent`'s login context, where tmux and its chats
+  reach the services of its GUI session, like `gputoolsserviced`. To stop a dev server for good, take its repo off the
+  list in `setup-mac-mini.sh` and close its window: `tmux kill-window -t servers:<repo>`. You can also run it
+  yourself: `zsh -l ~/mini-up.sh`.
 - Lines in `~/.zshrc` that open a view of `main`, on the main chat, at every SSH login, like levelsio. VS Code's
   terminals skip it: type `chats` there. A view goes away when its device leaves; the windows stay.
 - `~/.tmux.conf`: the mouse on, a long scrollback, Claude's copies reaching your device's clipboard, window names
@@ -504,7 +508,7 @@ tapping a tab opens its window. On the phone, `<` or `>` at its edges means more
 | `Ctrl-f` | Fit the window to this device again |
 | `⌃⌥←` / `⌃⌥→` | The previous / next tab, from the MacBook |
 | `Ctrl-b ,` | Rename this window |
-| `Ctrl-b [` | Scroll back in a shell or a dev server's window; `q` stops |
+| `Ctrl-b [` | Scroll back in a shell; `q` stops |
 | `Ctrl-b d` | Leave tmux for a shell on the mini: `exit` disconnects, `chats` goes back |
 
 In a chat, scroll with the wheel, or PgUp and PgDn: Claude handles its own scrolling.
@@ -520,8 +524,8 @@ starts a new main chat within 5 minutes.
 
 `Ctrl-n`, then the repo's folder in `~/Code` and Enter (Enter alone for all of `~/Code`), then a name and Enter. A
 new window opens with Claude in that folder, ready for your first prompt, and the other device sees its tab.
-- Name it after the task, like `fix-login`, not after the repo: a taken name, like a dev server's window or `claude`,
-  opens that window instead. A folder that isn't in `~/Code`, or no name, opens nothing.
+- Name it after the task, like `fix-login`, not after the repo: a taken name, like `claude`, opens that window
+  instead. A folder that isn't in `~/Code`, or no name, opens nothing.
 - Every folder in `~/Code` is trusted, so no chat asks whether to trust it. This also applies any hooks or MCP
   servers in a cloned repo's `.claude/` without asking, so read those first.
 - A chat edits the repo's own files, so its dev server shows the changes. For parallel tasks on one repo, your rules
@@ -567,11 +571,19 @@ claude --bg -n <name> "<prompt>"
 
 **Dev servers**
 
-The script starts the dev servers of the repos it clones. To start one yourself, in its own window named after the
-repo, which keeps running after you disconnect:
+The script starts the dev servers of the repos it clones. To start one yourself, in a window named after the repo in
+the session `servers`, out of the tabs, which keeps running after you disconnect:
 ```sh
-tmux new-window -t main: -n <repo> -c ~/Code/<repo> "npm run dev"
+tmux new-window -d -t servers: -n <repo> -c ~/Code/<repo> "npm run dev"
 ```
+`https://mini.<tailnet>.ts.net:5000` lists the running dev servers, each with its repo, screenshot, link and
+output. To watch them in tmux instead: `tmux attach -t servers`, and `Ctrl-b d` to leave.
+- The screenshots come from the headless Chrome that puppeteer downloads into `agent`'s `~/.cache/puppeteer` for the
+  repos that use it; without one, the page shows none. It renders on the GPU, so it takes the GPU lock the repos
+  share, for a few seconds per screenshot, only when the lock is free and nobody is queued, and only while the page
+  is open: each server's screenshot is redone every 5 minutes, and when it restarts.
+- A server that lists the repo's files, like `serve`, shows the repo's `website/` instead, when it has one: its
+  screenshot and link. Its port still links to the file listing.
 
 **Claude's keys in tmux**
 - A new line in a prompt: Ctrl+J.
@@ -597,7 +609,8 @@ Without VS Code, run `ssh -N -L <port>:localhost:<port> mini` and open `http://l
 
 **Script:** `setup-mac-mini.sh` publishes ports 5173–5180 with `tailscale serve`, each at the same port on the mini's
 tailnet address, where only your devices can reach it. Open a repo's dev server at
-`https://mini.<tailnet>.ts.net:<port>/` in Chrome; `tailscale serve status` shows what's published.
+`https://mini.<tailnet>.ts.net:<port>/` in Chrome, or pick it at `https://mini.<tailnet>.ts.net:5000`, which lists
+the running ones; `tailscale serve status` shows what's published.
 - Vite rejects hostnames it doesn't know. The script allows the tailnet name for every repo through
   `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` in `agent`'s `~/.zprofile`, so no repo needs `allowedHosts`.
 - Hot reload should connect through it, because the page's port is the dev server's port. If it doesn't, set
@@ -664,7 +677,8 @@ through reboots with nobody logged in, and Claude can change the colors and anim
 - [ ] `mini` and Termius `mini` both land in the main chat, and `mini` on the MacBook comes back after sleep; each
   device switches chats on its own; a chat opened with `Ctrl-n` on one shows up on the other, with a `!` while it
   waits on a permission prompt
-- [ ] VS Code Remote-SSH works; the dev servers open at `https://mini.<tailnet>.ts.net:<port>` on the phone
+- [ ] VS Code Remote-SSH works; the dev servers open at `https://mini.<tailnet>.ts.net:<port>` on the phone, and
+  `https://mini.<tailnet>.ts.net:5000` lists them
 - [ ] Tried everything from outside the home network: SSH, VS Code, the Claude app
 - [ ] Security key on the claude.ai sign-in account; trusted devices on
 

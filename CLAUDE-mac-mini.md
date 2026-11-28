@@ -9,26 +9,48 @@ in another city.
 - Claude normally runs as `agent`, a standard user without admin rights. Either way, don't use `sudo`: when something
   needs an admin (Homebrew installs and upgrades, the firewall, launchd, Tailscale, SSH), give me the exact command to
   run from my admin account instead of trying a workaround.
-- tmux session `main` holds the main chat (window `claude`), the other chats, and one window per dev server, named
-  after its repo. launchd runs `~/mini-up.sh` at boot and every 3 minutes: it starts the main chat and the dev servers
-  of the repos in its `serve=(...)` list, and restarts any that stopped. Add a repo to that list only when I ask;
-  otherwise start its server once, in a window named after the repo:
-  `tmux new-window -d -t '=main:' -n <repo> -c ~/Code/<repo> 'npm run dev'`. Restart a dev server in its own window
-  (`tmux respawn-window -k -t main:<repo>`) rather than starting another, and take a listed repo off the list before
-  stopping its server, or launchd starts it again.
+- tmux session `main` holds the main chat (window `claude`) and the other chats. Session `servers`, out of my tabs,
+  holds the dev servers (see Dev servers).
 
 ## Talking to me
 
 - I'm often on my phone. Send me a push notification when a long task finishes or needs a decision.
 - Don't open apps, browser windows or anything else on the screen: nobody will see it.
 
+## Dev servers
+
+`https://mini.<tailnet>.ts.net:5000` lists every dev server running on a port from 5173 to 5180, with a screenshot,
+a link and its output. It runs in the window `index` of tmux session `servers`, and moves there within seconds a dev
+server opened in `main`. launchd runs `~/mini-up.sh` at boot and every 3 minutes: it starts the main chat, the index
+and the dev servers of the repos in its `serve=(...)` list, and restarts any that stopped.
+
+To add a project to the list:
+1. Check its server isn't running already: its window in `tmux list-windows -t '=servers'`, or
+   `lsof -nP -iTCP:5173-5180 -sTCP:LISTEN`. Each repo in `~/Code` runs at most one dev server; never stop another
+   repo's.
+2. Pick a port from 5173 to 5180 that no other repo runs on or pins:
+   `grep -nE '517[3-9]|5180' ~/Code/*/vite.config.* ~/Code/*/package.json`. A server on any other port doesn't show
+   on the index, and the tailnet can't reach it.
+3. Pin the port in the repo, on `localhost`, so the server fails rather than move: for Vite,
+   `server: { port: <port>, strictPort: true }` in its config, since without `strictPort` Vite counts every port from
+   5173 to 5180 as taken by `tailscale serve` and moves past 5180. For a folder of static files, `serve` in its
+   devDependencies and a `dev` script like `serve -l tcp://127.0.0.1:<port> --no-port-switching`. Either way,
+   `npm run dev` starts it.
+4. Start it in a window named after the repo:
+   `tmux new-window -d -t '=servers:' -n <repo> -c ~/Code/<repo> 'npm run dev'`. It shows on the index within 5
+   seconds, with its screenshot once someone opens the page.
+5. The index shows the server's root page, or the repo's `website/` when the root lists the repo's files, as `serve`
+   does: give a repo of static files a `website/index.html` to show.
+6. Only when I ask to keep it running after restarts: add the repo to `serve=(...)` in `~/mini-up.sh`, and tell me to
+   add it to `setup-mac-mini.sh` in my dotfiles too, since each run of that script rewrites `~/mini-up.sh`.
+
+Restart a dev server in its own window (`tmux respawn-window -k -t servers:<repo>`) rather than starting another. Stop
+one with `tmux kill-window -t servers:<repo>`, after taking a listed repo off the list, or launchd starts it again.
+Read a server's output with `tmux capture-pane -p -t servers:<repo>`. While the index is open, its screenshots hold
+the GPU lock for a few seconds each, only when the lock is free and nobody is queued.
+
 ## Showing me results
 
-- Each repo in `~/Code` runs at most one dev server, on `localhost` with a port from 5173 to 5180, in a tmux window
-  named after the repo. Before starting one, check whether it's already running (its tmux window, or
-  `lsof -nP -iTCP:5173-5180 -sTCP:LISTEN`), and never stop another repo's server. Each repo pins its port in its
-  Vite config with `strictPort: true`: without it, Vite counts every port from 5173 to 5180 as taken by
-  `tailscale serve` and moves past 5180, out of the tailnet's reach.
 - Link pages, and the output in `*.local/` folders, as `https://mini.<tailnet>.ts.net:<port>/<path>`, with the port
   of that repo's dev server: it works on my phone and my MacBook. On the MacBook, VS Code also forwards the ports to
   `localhost`.
