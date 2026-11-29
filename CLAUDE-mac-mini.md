@@ -81,7 +81,8 @@ the GPU lock for a few seconds each, only when the lock is free and nobody is qu
 
 ## Status lamp
 
-A Yeelight Cube on my desk shows the sessions' status, driven by the hooks in `~/.claude/settings.json` and the files
-in `~/.claude/yeelight-cube/`. Leave them alone unless I ask. To change a status's colors, animation (`still`,
+A Yeelight Cube on my desk shows the sessions' status, driven by the hooks in `~/.claude/settings.json`, the files
+in `~/.claude/yeelight-cube/` and `/usr/local/lib/claude-cube/cube.mjs`, which launchd runs as root. Leave them alone
+unless I ask. To change a status's colors, animation (`still`,
 `breathe`, `pulse`, `spin` or `ripple`) or speed, edit `~/.claude/yeelight-cube/cube.json`; the cube picks it up
 within a second. Its log is `/tmp/claude-lamp/cube.log`.

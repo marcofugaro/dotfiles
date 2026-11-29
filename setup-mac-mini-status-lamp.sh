@@ -15,6 +15,8 @@ export SUDO_PROMPT="${bold}${yellow}Please enter your admin password, for sudo:$
 #   ./setup-mac-mini-status-lamp.sh --update   lets the new Node through the firewall, run by setup-mac-mini.sh --update
 
 lamp_dir=/Users/agent/.claude/yeelight-cube
+lib_dir=/usr/local/lib/claude-cube
+log=/tmp/claude-lamp/cube.log
 
 # Run a command as agent, from / since it can't enter the private admin home
 as_agent() {
@@ -51,9 +53,12 @@ allow_node
 
 section "The lamp's files"
 
-# Install the files in agent's ~/.claude
+# The hook and settings in agent's ~/.claude, and cube.mjs, which runs as root, where only root can change it
 as_agent mkdir -p "$lamp_dir"
-sudo install -o agent -g staff -m 644 yeelight-cube/cube.mjs yeelight-cube/lamp-hook.sh yeelight-cube/cube.example.json "$lamp_dir/"
+sudo install -o agent -g staff -m 644 yeelight-cube/lamp-hook.sh yeelight-cube/cube.example.json "$lamp_dir/"
+as_agent rm -f "$lamp_dir/cube.mjs"
+sudo install -d -o root -g wheel -m 755 /usr/local/lib "$lib_dir"
+sudo install -o root -g wheel -m 644 yeelight-cube/cube.mjs "$lib_dir/"
 
 # The cube's settings, from cube.example.json. Its address and its cubes from the base up come from the current
 # settings, or are asked the first time.
@@ -80,7 +85,8 @@ sed -e "s/\"ip\": \"[^\"]*\"/\"ip\": \"$cube_ip\"/" -e "s/\"modules\": \[[^]]*]/
 
 section "Boot job"
 
-# Run cube.mjs as agent at every boot, restarted if it stops
+# Run cube.mjs at every boot, restarted if it stops. As root, since macOS keeps a daemon running as agent off the local
+# network; it acts for agent and opens only agent's files.
 sudo tee /Library/LaunchDaemons/local.claude-cube.plist > /dev/null <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -88,12 +94,11 @@ sudo tee /Library/LaunchDaemons/local.claude-cube.plist > /dev/null <<'EOF'
 <dict>
   <key>Label</key>
   <string>local.claude-cube</string>
-  <key>UserName</key>
-  <string>agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/node</string>
-    <string>/Users/agent/.claude/yeelight-cube/cube.mjs</string>
+    <string>/usr/local/lib/claude-cube/cube.mjs</string>
+    <string>agent</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -110,24 +115,24 @@ sudo tee /Library/LaunchDaemons/local.claude-cube.plist > /dev/null <<'EOF'
 EOF
 sudo chown root:wheel /Library/LaunchDaemons/local.claude-cube.plist
 sudo chmod 644 /Library/LaunchDaemons/local.claude-cube.plist
-# Reloaded every run, so a changed plist or cube.mjs takes effect
+# Reloaded every run, so a changed plist or cube.mjs takes effect. The log's length before, to read only the new lines.
+log_start=$(($(cat "$log" 2> /dev/null | wc -l) + 1))
 sudo launchctl bootout system/local.claude-cube 2> /dev/null
 sudo launchctl bootstrap system /Library/LaunchDaemons/local.claude-cube.plist
 
-# Check the cube answers, giving the lamp time to find its new address if it moved
+# Check the lamp itself reaches the cube, giving it time to find its new address if it moved
 cube_found=false
-for _ in {1..10}; do
-  cube_ip="$(as_agent plutil -extract ip raw -o - "$lamp_dir/cube.json")"
-  if nc -z -G 1 "$cube_ip" 55443 &> /dev/null; then
+for _ in {1..20}; do
+  if tail -n +"$log_start" "$log" 2> /dev/null | grep -q 'music mode connected'; then
     cube_found=true
     break
   fi
   sleep 1
 done
 if $cube_found; then
-  ok "The cube answers at $cube_ip"
+  ok "The lamp is connected to the cube"
 else
-  warn "The cube doesn't answer at $cube_ip, and the lamp didn't find it on the network: please check it's on the Wi-Fi with LAN Control on in the Yeelight app"
+  warn "The lamp didn't connect to the cube: please check it's on the Wi-Fi with LAN Control on in the Yeelight app, and see $log"
 fi
 
 

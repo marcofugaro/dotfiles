@@ -19,7 +19,7 @@ speeds are yours to change, and Claude can change them too (see [Colors and anim
 ```
 Claude Code hooks (on the mini, every session)
   → lamp-hook.sh: works out the most urgent status across sessions, writes it to /tmp/claude-lamp/.state
-    → cube.mjs, always running: draws that status's animation, about 12 frames a second
+    → cube.mjs, always running as root: draws that status's animation, about 12 frames a second
       → Wi-Fi, Yeelight's local protocol → Yeelight Cube
 ```
 
@@ -65,7 +65,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "$NODE_BIN"
 - The rule lets any Node program on the mini accept connections from your home network; `cube.mjs` itself only
   accepts the cube.
 
-### 3. Install the files (as `agent`)
+### 3. Install the files (as `agent`, then `<you>`)
 
 From the MacBook, copy this folder to the mini:
 ```sh
@@ -78,12 +78,22 @@ nano ~/.claude/yeelight-cube/cube.json   # the cube's IP; under "modules", one e
 ```
 Module types are `5x5_blur` (Panel), `5x5_clear` (Matrix) and `1x1` (Spot).
 
-To try it, run `node ~/.claude/yeelight-cube/cube.mjs`, and in a second window run
+`cube.mjs` runs as root (see step 4), so as `<you>` move it where only root can change it:
+```sh
+sudo install -d -o root -g wheel -m 755 /usr/local/lib /usr/local/lib/claude-cube
+sudo install -o root -g wheel -m 644 /Users/agent/.claude/yeelight-cube/cube.mjs /usr/local/lib/claude-cube/
+sudo rm /Users/agent/.claude/yeelight-cube/cube.mjs
+```
+
+To try it, run `node /usr/local/lib/claude-cube/cube.mjs` as `agent`, and in a second window run
 `echo working > /tmp/claude-lamp/.state`, then `input`, `idle` and `off` the same way. Stop it with Ctrl-C.
 
 ### 4. Keep it running (as `<you>`)
 
-launchd starts `cube.mjs` at boot as `agent` and restarts it if it stops:
+launchd starts `cube.mjs` at boot and restarts it if it stops. It runs as root, on `agent`'s behalf: macOS's Local
+Network privacy drops every connection a daemon running as `agent` makes to the cube (`reason: NECP` in the system
+log). As root it opens only `agent`'s own files, never through a symlink, and runs the hook and creates files as
+`agent`, so it reaches nothing `agent` couldn't.
 ```sh
 sudo tee /Library/LaunchDaemons/local.claude-cube.plist >/dev/null <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -92,12 +102,11 @@ sudo tee /Library/LaunchDaemons/local.claude-cube.plist >/dev/null <<'EOF'
 <dict>
   <key>Label</key>
   <string>local.claude-cube</string>
-  <key>UserName</key>
-  <string>agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/node</string>
-    <string>/Users/agent/.claude/yeelight-cube/cube.mjs</string>
+    <string>/usr/local/lib/claude-cube/cube.mjs</string>
+    <string>agent</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

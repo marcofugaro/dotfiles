@@ -2,10 +2,10 @@
 /**
  * Animates a Yeelight Cube with the Claude Code status that lamp-hook.sh writes to /tmp/claude-lamp/.state.
  *
- *   node cube.mjs    # runs until stopped; launchd keeps it running (see README.md)
+ *   node cube.mjs [user]    # runs until stopped; launchd runs it as root for agent (see README.md)
  *
- * Each status has two colours, an animation and a cycle length in cube.json, next to this file, which is re-read
- * whenever it changes. The animations are drawn around each 5x5 cube's centre, so they look the same however the
+ * Each status has two colours, an animation and a cycle length in the user's ~/.claude/yeelight-cube/cube.json, which
+ * is re-read whenever it changes. The animations are drawn around each 5x5 cube's centre, so they look the same however the
  * cubes are stacked. It speaks Yeelight's LAN protocol (JSON lines over TCP, port 55443) the way the YeelightMatrix
  * library does: set_power, activate_fx_mode "direct", and update_leds with one base64 RGB triple per LED. Frames go
  * over "music mode", a connection the cube opens back to this process and doesn't rate-limit; without it the cube
@@ -16,35 +16,86 @@
 import { spawnSync } from 'node:child_process'
 import { createSocket } from 'node:dgram'
 import {
-  appendFileSync,
   closeSync,
-  mkdirSync,
+  constants,
+  existsSync,
+  fstatSync,
+  ftruncateSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   statSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { connect, createServer } from 'node:net'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { userInfo } from 'node:os'
+import { join } from 'node:path'
 
-const CONFIG = join(dirname(fileURLToPath(import.meta.url)), 'cube.json')
-const HOOK = join(dirname(fileURLToPath(import.meta.url)), 'lamp-hook.sh')
+// launchd runs this as root, since macOS keeps a daemon running as a user off the local network, on behalf of the
+// user named on its command line. It opens only that user's own files, never through a symlink, and runs the hook and
+// creates files as them, so root reaches nothing they couldn't.
+const USER = process.argv[2] ?? userInfo().username
+const id = (flag) => parseInt(spawnSync('/usr/bin/id', [flag, USER], { encoding: 'utf8' }).stdout, 10)
+const UID = id('-u')
+const GID = id('-g')
+if (!(UID > 0 && GID >= 0)) {
+  console.error(`cube.mjs: ${USER} isn't a user other than root`)
+  process.exit(1)
+}
+const HOME = `/Users/${USER}`
+
+const CONFIG = join(HOME, '.claude/yeelight-cube/cube.json')
+const HOOK = join(HOME, '.claude/yeelight-cube/lamp-hook.sh')
 const DIR = '/tmp/claude-lamp'
+const LOG = join(DIR, 'cube.log')
 const STATE = join(DIR, '.state')
 const TIMEOUT_MS = 3000
 const FADE_MS = 400
 const RETRY_MS = 10000
 const DISCOVER_MS = 2000
-mkdirSync(DIR, { recursive: true })
 
-const log = (message) => appendFileSync(join(DIR, 'cube.log'), `${new Date().toISOString()} ${message}\n`)
+const AS_USER = {
+  cwd: '/',
+  env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME },
+  ...(process.getuid() === 0 && { uid: UID, gid: GID }),
+}
+const asUser = (command, args, options) => spawnSync(command, args, { ...AS_USER, ...options })
+asUser('/bin/mkdir', ['-p', DIR])
+
+// An existing regular file of the user's, with its stats
+const openOwn = (file, flags) => {
+  const fd = openSync(file, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY)
+  const stats = fstatSync(fd)
+  if (stats.isFile() && stats.uid === UID) return { fd, stats }
+  closeSync(fd)
+  throw new Error(`${file} isn't ${USER}'s file`)
+}
+
+// A line that can't be written is dropped
+const log = (message) => {
+  try {
+    if (!existsSync(LOG)) {
+      asUser('/bin/mkdir', ['-p', DIR])
+      asUser('/usr/bin/touch', [LOG])
+    }
+    const { fd } = openOwn(LOG, constants.O_WRONLY | constants.O_APPEND)
+    try {
+      writeSync(fd, `${new Date().toISOString()} ${message}\n`)
+    } finally {
+      closeSync(fd)
+    }
+  } catch {}
+}
 
 const read = (file) => {
   try {
-    return readFileSync(file, 'utf8').trim()
+    const { fd } = openOwn(file, constants.O_RDONLY)
+    try {
+      return readFileSync(fd, 'utf8').trim()
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     return ''
   }
@@ -63,7 +114,7 @@ const loadConfig = () => {
   if (time === configTime) return
   configTime = time
   try {
-    config = JSON.parse(readFileSync(CONFIG, 'utf8'))
+    config = JSON.parse(read(CONFIG))
     log('loaded cube.json')
   } catch (error) {
     log(`cube.json: ${error.message}`)
@@ -187,10 +238,16 @@ const discover = () =>
 const moveTo = (ip) => {
   log(`cube found at ${ip}`)
   config.ip = ip
+  let fd
   try {
-    writeFileSync(CONFIG, readFileSync(CONFIG, 'utf8').replace(/"ip":\s*"[^"]*"/, `"ip": "${ip}"`))
+    ;({ fd } = openOwn(CONFIG, constants.O_RDWR))
+    const text = readFileSync(fd, 'utf8').replace(/"ip":\s*"[^"]*"/, `"ip": "${ip}"`)
+    ftruncateSync(fd)
+    writeSync(fd, text, 0)
   } catch (error) {
     log(`cube.json: ${error.message}`)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
   }
 }
 
@@ -310,9 +367,10 @@ const TAIL_BYTES = 65536
 const lastMessage = (transcript, since) => {
   let fd
   try {
-    const { size, mtimeMs } = statSync(transcript)
+    let stats
+    ;({ fd, stats } = openOwn(transcript, constants.O_RDONLY))
+    const { size, mtimeMs } = stats
     if (mtimeMs <= since) return null
-    fd = openSync(transcript, 'r')
     const length = Math.min(size, TAIL_BYTES)
     const tail = Buffer.alloc(length)
     readSync(fd, tail, 0, length, size - length)
@@ -347,7 +405,7 @@ const isRunning = (pid) => {
   }
 }
 
-const runHook = (state, input) => spawnSync('/bin/bash', [HOOK, state], { input: JSON.stringify(input) })
+const runHook = (state, input) => asUser('/bin/bash', [HOOK, state], { input: JSON.stringify(input) })
 
 // When the Bash tool's commands running under each of the given Claude processes started, in ms. Claude runs each
 // command in a shell that sources one of its shell snapshots.
