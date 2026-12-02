@@ -233,8 +233,9 @@ appearance:
   spaciness: 1.1
   css: >-
 
-    .btn-group.background.ng-tns-c29-0
-    .d-flex.ng-tns-c29-0.ng-star-inserted:nth-child(2) {
+    body > app-root > div > div >
+    div.tab-bar.tab-bar-no-controls-overlay.ng-star-inserted >
+    div:nth-child(3) > div:nth-child(2) > button {
       display: none !important;
     }
 hacks: {}
