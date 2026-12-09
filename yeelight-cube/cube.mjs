@@ -54,6 +54,8 @@ const TIMEOUT_MS = 3000
 const FADE_MS = 400
 const RETRY_MS = 10000
 const DISCOVER_MS = 2000
+// Well within the 2 hours after which the hook drops a silent session
+const SHELL_REFRESH_MS = 600000
 
 const AS_USER = {
   cwd: '/',
@@ -408,10 +410,15 @@ const isRunning = (pid) => {
 const runHook = (state, input) => asUser('/bin/bash', [HOOK, state], { input: JSON.stringify(input) })
 
 // When the Bash tool's commands running under each of the given Claude processes started, in ms. Claude runs each
-// command in a shell that sources one of its shell snapshots.
+// command, in the background or not, in a shell that sources one of its shell snapshots.
 const bashStarts = (pids) => {
   const starts = new Map(pids.map((pid) => [pid, []]))
-  const { stdout } = spawnSync('/bin/ps', ['-A', '-ww', '-o', 'ppid=,etime=,command='], { encoding: 'utf8' })
+  // Their children first, so ps reads only those command lines
+  const children = spawnSync('/usr/bin/pgrep', ['-P', pids.join(',')], { encoding: 'utf8' }).stdout?.trim()
+  if (!children) return starts
+  const { stdout } = spawnSync('/bin/ps', ['-ww', '-o', 'ppid=,etime=,command=', '-p', children.split('\n').join(',')], {
+    encoding: 'utf8',
+  })
   const now = Date.now()
   for (const line of stdout?.split('\n') ?? []) {
     const [, ppid, elapsed, command] = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/) ?? []
@@ -426,14 +433,18 @@ const bashStarts = (pids) => {
 
 // A session ends without SessionEnd when its process exits or moves on to another session (a fork, a resume, a
 // crash), so it's dropped then. An interrupt fires no hook, so a busy session whose transcript ends with one since its
-// last hook goes idle. Accepting a permission prompt fires no hook either, and the command can run for minutes, so a
-// session waiting on one goes back to working once a Bash command starts under its process. Its subagents' commands
-// run there too, so not while it has any.
+// last hook goes idle. A session counts as working while Bash commands run under its process, since one run in the
+// background can outlive the turn. Accepting a permission prompt fires no hook either, and the command can run for
+// minutes, so a session waiting on one goes back to working once a Bash command starts under its process. Its
+// subagents' commands run there too, so not while it has any.
 const checkSessions = () => {
   const names = readdirSync(DIR)
-  const parents = new Set(names.filter((name) => name.includes('.')).map((name) => name.split('.')[0]))
+  // Sessions with a subagent's <session>.<agent id>
+  const parents = new Set(
+    names.filter((name) => name.includes('.') && !name.endsWith('.shell')).map((name) => name.split('.')[0]),
+  )
   const sessions = []
-  // Sessions only: not .state, the log or a subagent's <session>.<agent id>
+  // Sessions only: not .state, .lock, the log, a subagent's <session>.<agent id> or <session>.shell
   for (const session of names) {
     if (session.includes('.')) continue
     const file = join(DIR, session)
@@ -444,6 +455,7 @@ const checkSessions = () => {
   }
   const newest = new Map()
   for (const s of sessions) if (s.pid && !(newest.get(s.pid)?.since > s.since)) newest.set(s.pid, s)
+  const live = []
   const prompts = []
   for (const s of sessions) {
     if (s.stale || (s.pid && (!isRunning(s.pid) || newest.get(s.pid) !== s))) {
@@ -451,6 +463,7 @@ const checkSessions = () => {
       runHook('off', { session_id: s.session })
       continue
     }
+    if (s.pid) live.push(s)
     if (s.status !== 'working' && s.status !== 'input') continue
     if (s.transcript && isInterrupt(lastMessage(s.transcript, s.since))) {
       log(`session ${s.session} interrupted`)
@@ -459,8 +472,20 @@ const checkSessions = () => {
       prompts.push(s)
     }
   }
-  if (!prompts.length) return
-  const starts = bashStarts(prompts.map((s) => s.pid))
+  if (!live.length) return
+  const starts = bashStarts(live.map((s) => s.pid))
+  for (const s of live) {
+    const running = starts.get(s.pid).length > 0
+    const shell = statSync(join(DIR, `${s.session}.shell`), { throwIfNoEntry: false })
+    const age = shell ? Date.now() - shell.mtimeMs : Infinity
+    if (running && age > SHELL_REFRESH_MS) {
+      if (!shell) log(`session ${s.session} running commands`)
+      runHook('working', { session_id: s.session, hook_event_name: 'Shell' })
+    } else if (!running && shell) {
+      log(`session ${s.session} commands done`)
+      runHook('off', { session_id: s.session, hook_event_name: 'Shell' })
+    }
+  }
   for (const s of prompts) {
     // ps gives each start to the second, so one in the second before the prompt doesn't count
     if (!starts.get(s.pid).some((start) => start - 1000 > s.since)) continue

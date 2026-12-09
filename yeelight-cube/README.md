@@ -190,10 +190,13 @@ every cube in a stack shows the same animation.
   `SubagentStop`: a background agent still running after the chat's turn ends keeps the cube working, and its last
   tool call can't leave the session stuck on working. A permission prompt's notification, 6 seconds after it, doesn't
   say which subagent asked, so it only counts for a prompt that fired no `PermissionRequest`.
+- **Background commands,** like a render still running when Claude's turn ends, keep the cube working until they
+  finish: `cube.mjs` checks once a second for Bash commands running under each session's Claude process. A dev server
+  started that way would keep it working too, so dev servers belong in tmux.
 - **Sessions that end without saying so** (a fork or resume into a new session, a crash, a closed terminal) stop
   counting within a second: each session's file records its Claude process, and `cube.mjs` drops the session once that
   process exits or moves on to another session. Any session left over still stops counting after 2 hours without
-  events.
+  events or running commands.
 - **If the cube is offline,** Claude isn't slowed down: the hook only writes a file. `cube.mjs` retries every
   10 seconds.
 - **If the cube's address changes,** `cube.mjs` finds it with Yeelight's discovery, a search on the local network that
@@ -216,6 +219,8 @@ All of this ran against a stand-in cube that speaks the same protocol:
   `PostToolUse`, or `PostToolUseFailure` if it fails, and the prompt's notification comes 6 seconds later without the
   subagent's id. With `cube.mjs` watching, accepting a 15-second command showed working within 0.2 seconds, a prompt
   left waiting stayed on "needs you", and a background subagent's accepted prompt went back to working.
+- **Background commands,** with a stand-in Claude process: a command still running at `Stop` kept the cube working
+  until it ended, and an interrupt dropped the session's subagent but kept its running command.
 
 On the real cube (it reports itself as a `CubeMatrix`, firmware 92): started at its old address, `cube.mjs` timed out
 after 3 seconds, found the cube at its new address, saved it in `cube.json` and connected music mode.

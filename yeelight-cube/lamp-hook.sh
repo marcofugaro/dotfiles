@@ -5,11 +5,14 @@
 # Each session's file holds its state, the pid of its Claude process, then its transcript's path: cube.mjs uses them to
 # notice what fires no hook, an interrupt or an accepted permission prompt. Each running subagent has its own file,
 # <session>.<agent id>, from SubagentStart until SubagentStop, since its events carry the parent's session id and can
-# outlive the parent's Stop.
+# outlive the parent's Stop. <session>.shell, from cube.mjs, says working while Bash commands run under the session's
+# process, since a background one can outlive its Stop too.
 # Stop the whole script on Ctrl+C, even when the interrupted command catches it
 trap 'exit 130' INT
 DIR=/tmp/claude-lamp
 mkdir -p "$DIR"
+# One event at a time, so the status worked out from all sessions is never stale. Held until the script exits.
+exec 9>"$DIR/.lock" && /usr/bin/lockf -s -t 2 9
 
 state=$1
 {
@@ -27,7 +30,16 @@ session=${session:-default}
 # asked, so it only counts for a prompt that fired none
 [[ $hook_event == Notification ]] && grep -qsx input "$DIR/$session" "$DIR/$session".* && exit
 
-if [[ -n $agent ]]; then
+if [[ $hook_event == Shell ]]; then
+  # Sent by cube.mjs when commands start or stop, and every few minutes while they run, which keeps an idle session
+  # from going stale
+  if [[ $state == off ]]; then
+    rm -f "$DIR/$session.shell"
+  else
+    echo "$state" >"$DIR/$session.shell"
+    grep -qsx idle "$DIR/$session" && touch "$DIR/$session"
+  fi
+elif [[ -n $agent ]]; then
   file="$DIR/$session.$agent"
   if [[ $state == off ]]; then
     rm -f "$file"
@@ -45,8 +57,10 @@ else
     # An accept only ends the prompt cube.mjs saw, not a state a hook wrote since
     [[ $hook_event == Accept && $current != input ]] && exit
     printf '%s\n' "$state" "$pid" "$transcript" >"$file"
-    # An interrupt also ends the session's subagents, without SubagentStop
-    [[ $hook_event == Interrupt ]] && rm -f "$file".*
+    # An interrupt also ends the session's subagents, without SubagentStop, but not its background commands
+    if [[ $hook_event == Interrupt ]]; then
+      for sub in "$file".*; do [[ $sub == *.shell ]] || rm -f "$sub"; done
+    fi
   else
     # The Claude process running the session, the first ancestor that isn't a shell, so cube.mjs can drop the session
     # once that process exits or moves on to another session
