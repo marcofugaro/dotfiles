@@ -122,15 +122,20 @@ async function titleOf(url) {
   }
 }
 
-// The path of the page a server shows, kept for 15 seconds: its root, or the repo's website/ when the root lists the
-// repo's files, as serve does
+// The path of the page a server shows, kept for 15 seconds: its root, or the repo's docs/ or website/ when the root
+// lists the repo's files, as serve does
 async function page(port) {
   const kept = pages.get(port)
   if (kept && Date.now() - kept.time < 15000) return kept.path
   let path = '/'
   const title = (await titleOf(`http://127.0.0.1:${port}/`)) ?? ''
   if (/^(Files within|Index of|Directory listing for) /.test(title)) {
-    if ((await titleOf(`http://127.0.0.1:${port}/website/`)) !== null) path = '/website/'
+    for (const dir of ['/docs/', '/website/']) {
+      if ((await titleOf(`http://127.0.0.1:${port}${dir}`)) !== null) {
+        path = dir
+        break
+      }
+    }
   }
   pages.set(port, { path, time: Date.now() })
   return path
