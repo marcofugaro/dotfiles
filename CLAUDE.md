@@ -5,6 +5,7 @@ These rules apply to every project here, and to subagents and workflows too.
 ## Talking to me
 
 - Lead with the result and keep messages short.
+- Be concise and direct: no preambles, no jargon. Explain technical terms in plain words only when I ask.
 - Questions wait for my answer, so ask when you're blocked rather than guessing.
 - Give prices in euros. Convert dollar-only prices at the ECB rate and say which rate and date.
 
