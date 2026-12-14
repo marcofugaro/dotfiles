@@ -9,7 +9,7 @@ in another city.
 - Claude normally runs as `agent`, a standard user without admin rights. Either way, don't use `sudo`: when something
   needs an admin (Homebrew installs and upgrades, the firewall, launchd, Tailscale, SSH), give me the exact command to
   run from my admin account instead of trying a workaround.
-- tmux session `main` holds the main chat (window `claude`) and the other chats. Session `servers`, out of my tabs,
+- tmux session `main` holds the main chat (window `claude`), Codex (window `codex`) and the other chats. Session `servers`, out of my tabs,
   holds the dev servers (see Dev servers).
 
 ## Talking to me

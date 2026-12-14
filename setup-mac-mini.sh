@@ -12,8 +12,8 @@ export SUDO_PROMPT="${bold}${yellow}Please enter your admin password, for sudo:$
 # Mac mini setup: run at the mini itself, from the admin account, after setup.sh.
 # Before running it, in the Tailscale admin console: save the access policy that owns tag:mini, and turn on
 # MagicDNS and HTTPS certificates (README-mac-mini.md, step 5).
-# At the end it turns FileVault off and automatic login on, then asks for Find My, the phone on Tailscale, the SSH keys, the Claude and
-# GitHub logins and the repos, explaining each. Safe to run again: it skips what's done, so run it again to add keys
+# At the end it turns FileVault off and automatic login on, then asks for Find My, the phone on Tailscale, the SSH keys, the Claude,
+# Codex and GitHub logins and the repos, explaining each. Safe to run again: it skips what's done, so run it again to add keys
 # or repos.
 #   ./setup-mac-mini.sh --lock-ssh   allows only key logins from the tailnet, done for you once both users have a key
 #   ./setup-mac-mini.sh --update     updates Homebrew packages and refreshes what they leave behind
@@ -92,7 +92,7 @@ finally:
 PY
 }
 
-# Blender Lab's MCP server for agent's Claude, with its add-on in agent's Blender, which runs in the background
+# Blender Lab's MCP server for agent's Claude and Codex, with its add-on in agent's Blender, which runs in the background
 # since the mini has no screen. Each Blender version keeps its own settings and add-ons, so --update copies and
 # installs them again
 blender_mcp_version=1.0.3
@@ -141,7 +141,9 @@ EOF
     as_agent zsh -lc "~/.local/bin/claude mcp remove blender -s user &> /dev/null
       ~/.local/bin/claude mcp add blender -s user -e BLENDER_PATH=$agent_blender/Contents/MacOS/Blender \
         -- ~/.local/bin/blender-mcp" > /dev/null &&
-    ok "Blender MCP $blender_mcp_version is ready for agent's Claude, from its next chat" ||
+    as_agent zsh -lc "codex mcp add blender --env BLENDER_PATH=$agent_blender/Contents/MacOS/Blender \
+      -- ~/.local/bin/blender-mcp" > /dev/null &&
+    ok "Blender MCP $blender_mcp_version is ready for agent's Claude and Codex, from their next start" ||
     warn "Blender MCP failed, see above: please run this script again"
   rm -rf "$dir"
 }
@@ -255,6 +257,9 @@ section "Packages"
 
 # Install tmux, the Tailscale daemon, Git LFS, and uv for the Blender MCP server
 brew_install tmux tailscale git-lfs uv
+
+# Install Codex, OpenAI's coding agent, for both users; --update upgrades it
+brew list --cask codex &> /dev/null || brew install --cask codex
 
 # Git LFS's filters in ~/.gitconfig, set again each run since setup.sh replaces it
 git lfs install > /dev/null
@@ -403,6 +408,49 @@ sudo dseditgroup -o edit -a agent -t user _developer
 # Install Claude Code in its home, where it updates itself
 as_agent test -x /Users/agent/.local/bin/claude || as_agent bash -c 'cd ~ && curl -fsSL https://claude.ai/install.sh | bash'
 
+# Codex's default model, its login kept in a file, since agent has no keychain, and the bell when it needs you or
+# finishes, which turns its tab red like a chat's: always, since tmux doesn't tell it when its window is hidden.
+# Codex writes its own settings to the same file, so this sets only these keys, each in its table
+as_agent mkdir -p /Users/agent/.codex
+as_agent python3 -I - /Users/agent/.codex/config.toml <<'EOF' || warn "Codex settings skipped: ~/.codex/config.toml isn't valid TOML"
+import re, sys, tomllib
+from pathlib import Path
+
+path = Path(sys.argv[1])
+# Keys by table, "" for the top level
+settings = {
+    "": {"model": "gpt-6.3-astra", "cli_auth_credentials_store": "file"},
+    "tui": {"notification_method": "bel", "notification_condition": "always"},
+}
+text = path.read_text() if path.exists() else ""
+tomllib.loads(text)
+
+# The file as sections, each a table's name and its lines, header included; None for an array of tables
+sections = [["", []]]
+for line in text.splitlines():
+    header = re.match(r"\s*(\[\[?)([^\[\],]+)\]\]?\s*(#.*)?$", line)
+    if header:
+        sections.append([None if header[1] == "[[" else header[2].strip(), [line]])
+    else:
+        sections[-1][1].append(line)
+
+for table, values in settings.items():
+    section = next((s for s in sections if s[0] == table), None)
+    if section is None:
+        if sections[-1][1] and sections[-1][1][-1].strip():
+            sections[-1][1].append("")
+        section = [table, [f"[{table}]"]]
+        sections.append(section)
+    keys = re.compile(r"\s*(%s)\s*=" % "|".join(values))
+    head = section[1][:1] if table else []
+    body = [line for line in section[1][len(head):] if not keys.match(line)]
+    section[1] = head + [f'{key} = "{value}"' for key, value in values.items()] + body
+
+new = "\n".join(line for _, lines in sections for line in lines) + "\n"
+tomllib.loads(new)
+path.write_text(new)
+EOF
+
 # The same dotfiles as the admin
 for file in .zshrc .vimrc .gitconfig .gitignore; do
   sudo install -o agent -g staff -m 644 "$file" /Users/agent/
@@ -454,7 +502,7 @@ if [[ -n "$SSH_CONNECTION" && -z "$TMUX" && "$TERM_PROGRAM" != "vscode" && $- ==
 fi
 EOF
 
-# Trust ~/Code and its repos, so Claude starts in them without asking; mini-up.sh, Ctrl-n, the shell's claude and
+# Trust ~/Code and its repos, so Claude and Codex start in them without asking; mini-up.sh, Ctrl-n, the shell's claude and
 # every chat's start run it again, for new clones
 as_agent rm -f /Users/agent/trust-folder.py
 as_agent mkdir -p /Users/agent/.claude
@@ -550,16 +598,16 @@ as_agent zsh -lc 'tmux source-file ~/.tmux.conf' &> /dev/null
 sudo install -o agent -g staff -m 644 servers-index.mjs /Users/agent/servers-index.mjs
 as_agent zsh -lc "tmux respawn-window -k -t '=servers:index'" &> /dev/null
 
-# Starts Claude and the listed dev servers in tmux unless they're running, launchd runs it at boot and every 3 minutes
+# Starts Claude, Codex and the listed dev servers in tmux unless they're running, launchd runs it at boot and every 3 minutes
 as_agent mkdir -p /Users/agent/Code
 as_agent tee /Users/agent/mini-up.sh > /dev/null <<'EOF'
 #!/bin/zsh -l
-# Starts the main chat in the tmux session main, and in the session servers the index of the dev servers and each
+# Starts the main chat and Codex in the tmux session main, and in the session servers the index of the dev servers and each
 # listed repo's dev server in a window named after it, unless running.
 # launchd runs it at boot and every 3 minutes; you can also run it yourself: zsh -l ~/mini-up.sh
 cd ~/Code || exit 1
 
-# Trust ~/Code's folders, new clones included, so Claude starts in them without asking
+# Trust ~/Code's folders, new clones included, so Claude and Codex start in them without asking
 python3 -I ~/.claude/trust-code.py
 
 # After a power cut the router can take minutes to come back, and Claude needs the internet
@@ -582,6 +630,8 @@ if ! tmux has-session -t '=main' 2>/dev/null &&
   tmux new-session -d -s main -t main -c ~/Code 2>/dev/null
 fi
 start main claude ~/Code "$HOME/.local/bin/claude -n main"
+# Codex in the tab beside it, once agent is logged in to it
+codex login status &> /dev/null && start main codex ~/Code codex
 
 # The dev servers run in the session servers, out of the tabs. Its window index lists them at https://<mini>:5000,
 # and moves there those opened among the tabs
@@ -652,7 +702,7 @@ sudo tee "/Library/Application Support/ClaudeCode/managed-settings.json" > /dev/
 {
   "permissions": {
     "disableBypassPermissionsMode": "disable",
-    "deny": ["Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.claude/.credentials.json)"],
+    "deny": ["Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.claude/.credentials.json)", "Read(~/.codex/auth.json)"],
     "ask": ["Bash(git push *)"]
   }
 }
@@ -843,6 +893,19 @@ if ! as_agent zsh -lc '~/.local/bin/claude auth status' &> /dev/null; then
   as_agent zsh -lc 'cd ~ && ~/.local/bin/claude auth login'
   # The boot job may have started Claude before the login, restart it logged in
   as_agent zsh -lc 'tmux respawn-window -k -t main:claude' 2> /dev/null
+fi
+
+
+section "Codex login for agent"
+
+# ChatGPT's device login, since the mini has no browser: the code goes in on another device
+if ! as_agent zsh -lc 'codex login status' &> /dev/null; then
+  ask "Please log agent in to Codex with your ChatGPT account:"
+  cat <<'EOF'
+1. On the phone or the MacBook, turn on device code login in ChatGPT's settings, under Security, if it's off
+2. Open the link it prints, enter the code it shows and approve Codex
+EOF
+  as_agent zsh -lc 'cd ~ && codex login --device-auth'
 fi
 
 

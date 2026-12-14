@@ -413,6 +413,12 @@ prints, approve with your claude.ai account (not an API key), and paste the code
 - SSH sessions can't unlock the keychain, so the login is saved in `~/.claude/.credentials.json`.
 - Don't use an API key: Remote Control only works with a claude.ai login.
 
+**Codex:** `setup-mac-mini.sh` installs OpenAI's Codex CLI with Homebrew for both users, sets `agent`'s default model
+to `gpt-6.3-astra` in `~/.codex/config.toml`, and runs `codex login --device-auth` as `agent`, unless it's logged in
+already. Turn on device code login in ChatGPT's security settings first, then open the link it prints on the phone or
+the MacBook and enter the code. The login is saved in `~/.codex/auth.json`, since `agent` has no keychain, which
+Claude's file tools can't read. `trust-code.py` trusts `~/Code` and its repos for Codex too, so it doesn't ask.
+
 Bring your Claude memory over from the MacBook, for each repo. Its folder name follows the repo path, which changes
 because the user is `agent`:
 ```sh
@@ -430,7 +436,8 @@ it, or answer it, on the other. The chats keep running when you disconnect. Back
 chats in VS Code's panel have no window.
 
 **Script:** for `agent`, `setup-mac-mini.sh` sets up:
-- `~/mini-up.sh`, which waits for the internet, then starts the main chat in the window `claude`, in `~/Code`, and in
+- `~/mini-up.sh`, which waits for the internet, then starts the main chat in the window `claude` and Codex in the
+  window `codex`, once `agent` is logged in to it, both in `~/Code`, and in
   the session `servers` the index of the dev servers and the dev server of each repo in its `serve=(...)` list, in a
   window named after the repo, skipping what's already running. The index also moves there, within seconds, a dev
   server opened among the tabs. A launchd job runs it as `agent` at every boot and every 3 minutes after, so the main
@@ -456,7 +463,8 @@ chats in VS Code's panel have no window.
 - `~/.claude/trust-code.py`, for `agent` and `<you>`, from [trust-code.py](trust-code.py), which marks `~/Code`
   and every git repo up to three folders deep in it as trusted in `~/.claude.json`, holding Claude Code's own lock on
   that file. Claude's trust of a folder covers the folders below it but stops at a git repo's root, so each repo needs
-  its own entry. It runs before Claude starts from the shell's `claude` and `Ctrl-n`, at the start of every chat from
+  its own entry. Where Codex is set up, it marks the same folders as trusted in `~/.codex/config.toml` too: Codex
+  checks only the folder it starts in and its repo's root. It runs before Claude starts from the shell's `claude` and `Ctrl-n`, at the start of every chat from
   a `SessionStart` hook, so a repo cloned in one chat is trusted in the next, even one started from the Claude app,
   and every 3 minutes from `mini-up.sh`.
 - `~/.zshenv`, for `agent` and `<you>`, which puts Homebrew on the path for commands run over SSH, as Mosh's are. It
@@ -520,6 +528,9 @@ The window `claude` holds the main chat, which starts at boot in `~/Code`, where
 either device: both show the same conversation, so type from one at a time. `/clear` starts it over, and `/resume`
 brings back an earlier conversation. If it exits, with `/exit` or Ctrl+C twice, its window closes and the boot job
 starts a new main chat within 5 minutes.
+
+The window `codex` beside it holds Codex, in `~/Code` too. Its tab turns red with a `!` when Codex asks for approval
+or finishes, like a chat's, and it comes back the same way if it exits.
 
 **Start a new chat**
 
@@ -674,6 +685,7 @@ through reboots with nobody logged in, and Claude can change the colors and anim
 - [ ] SSH keys from the MacBook and the phone; `--lock-ssh` run and password logins refused
 - [ ] `agent` logged in to GitHub; repos cloned, each with its own port; GPU tests pass over SSH
 - [ ] Claude Code logged in as `agent` with claude.ai; memory copied
+- [ ] Codex logged in as `agent` with ChatGPT: `codex login status`
 - [ ] The main chat comes back after a restart, and GPU tests pass in a shell window (`Ctrl-t`) there
 - [ ] `mini` and Termius `mini` both land in the main chat, and `mini` on the MacBook comes back after sleep; each
   device switches chats on its own; a chat opened with `Ctrl-n` on one shows up on the other, with a `!` while it

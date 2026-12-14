@@ -97,7 +97,7 @@ section "Claude Code"
 
 mkdir -p ~/.claude
 
-# Trust ~/Code and its repos, so Claude starts in them without asking; the shell's claude and every chat's start run it
+# Trust ~/Code and its repos, so Claude and Codex start in them without asking; the shell's claude and every chat's start run it
 # again, for new clones
 cp trust-code.py ~/.claude/trust-code.py
 python3 -I ~/.claude/trust-code.py
