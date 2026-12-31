@@ -19,9 +19,15 @@ IMPORTANT: please make the comments concise and timeless.
 
 ## GPU and testing
 
-- One GPU serves every session, agent and worktree. Run every GPU command through the repo's lock,
-  `node scripts/gpu-lock.js -- <command>`: node-webgpu tests, puppeteer, probes and profiling. In a project without
-  that script, run GPU work one job at a time.
+- One GPU serves every session, agent and worktree. Run every GPU command through the machine-wide lock,
+  `gpu-lock <command>` (a repo's `node scripts/gpu-lock.js` runs the same): node-webgpu tests, puppeteer, probes and
+  profiling. Put `--` before a command that has its own `--`.
+- Use `--first` only when I ask for it: `gpu-lock --first <command>` puts a job ahead of every waiting one (the run
+  holding the lock is never stopped). Subagents and workflows use it only if my request names their job or I
+  allowed it for the whole conversation; tell them so.
+- Use `--last` only when I ask for it: `gpu-lock --last <command>` keeps a job behind every other one, even those
+  queued after it, so it runs only when no other job waits. Subagents and workflows never use it unless my request
+  names their job.
 - Run anything whose result is a time alone, and check the GPU is idle first:
   `ioreg -r -d 1 -w 0 -c IOAccelerator | grep -o '"Device Utilization %"=[0-9]*'` should read about 0–10.
 - Use the `chrome-devtools-mcp` tools and skills only when I say so.

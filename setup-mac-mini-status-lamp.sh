@@ -12,7 +12,7 @@ export SUDO_PROMPT="${bold}${yellow}Please enter your admin password, for sudo:$
 # Yeelight Cube status lamp for the Mac mini: run from the admin account, after setup-mac-mini.sh.
 # First put the cube on your Wi-Fi (yeelight-cube/README.md, step 1). Safe to run again: it installs the lamp's files and
 # settings again, keeping the cube's address and cubes.
-#   ./setup-mac-mini-status-lamp.sh --update   lets the new Node through the firewall, run by setup-mac-mini.sh --update
+#   ./setup-mac-mini-status-lamp.sh --update   lets the new Node through the firewall, run by update-mac-mini.sh
 
 lamp_dir=/Users/agent/.claude/yeelight-cube
 lib_dir=/usr/local/lib/claude-cube

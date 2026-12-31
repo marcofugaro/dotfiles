@@ -1,6 +1,6 @@
 // The index of the dev servers on the ports tailscale serve publishes: each one's repo, screenshot, link and
-// console. It also keeps them out of the tabs, moving a dev server opened in the tmux session main to the session
-// servers. mini-up.sh runs it as agent in the window index of the session servers, and tailscale serve publishes it at
+// console, and the repos of ~/Code whose dev server is stopped, to start them. It also keeps the tabs to chats and shells, moving a dev server or long job opened in the tmux session main
+// to the session servers. mini-up.sh runs it as agent in the window index of the session servers, and tailscale serve publishes it at
 // https://<mini>:5000. Node only, no packages.
 import { createServer } from 'node:http'
 import { execFile, spawn } from 'node:child_process'
@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -22,22 +23,39 @@ import { basename, join } from 'node:path'
 const PORT = Number(process.env.PORT) || 5000
 // The dev servers' ports, as setup-mac-mini.sh publishes them
 const FIRST = 5173
-const LAST = 5180
+const LAST = 5199
 const PORTS = Array.from({ length: LAST - FIRST + 1 }, (_, i) => FIRST + i)
 
-// Screenshots are taken while someone has the page open, one at a time, each this long after the app loads, and again
-// once they're this old or the server restarts
+// Screenshots are taken while someone has the page open, one per turn on the GPU, each this long after the app loads.
+// Each is kept as a file named after its repo, worktree and page, and taken again only when asked, or this long after
+// it failed
 const SHOT_WAIT = 4000
-const SHOT_EVERY = 5 * 60_000
+const SHOT_RETRY = 5 * 60_000
 const VIEWER_GONE = 60_000
+const SHOTS = join(homedir(), '.cache/servers-index')
+// How many times each repo or worktree was opened from the index, and the counts the day started with, which order the
+// list so it changes once a day
+const VISITS = join(SHOTS, 'visits.json')
+const CODE = join(homedir(), 'Code')
 
 // The windows of the dev servers listed last, the only ones whose console the page shows
 let consoles = new Set()
 const pages = new Map()
-// port → { image, time, pid }
-const shots = new Map()
+// port → its screenshot's file, as listed last
+let files = new Map()
+// port → its name in the visits, as listed last
+let names = new Map()
+// files to take again, and when each last failed
+const retakes = new Set()
+const failed = new Map()
 let viewed = 0
+// the screenshot under way: { file, taking }, waiting for the GPU until taking
 let shooting = null
+// The stopped repos listed last, the only ones the page can start, and those whose window is being opened
+let startable = new Set()
+const opening = new Set()
+// repo → the last output of its dev server, when it exited with an error
+const failures = new Map()
 
 // A command's output, empty when it fails; lsof exits 1 when part of what it's asked for is missing
 function run(cmd, args) {
@@ -156,28 +174,78 @@ function describe(cwd) {
   return worktree ? { repo: basename(worktree[1]), worktree: worktree[2] } : { repo: basename(cwd) }
 }
 
-// Windows in main started with a command, not shells or chats, whose processes listen on a dev server's port, move to
-// the session servers. A dev server a chat starts runs in the chat's window, and stays.
+// A command that starts Claude or Codex, as tmux quotes it
+const CHAT = /^["']?(\S*\/)?(claude|codex)(["'\s]|$)/
+
+// The tabs keep chats and shells: windows in main whose panes were all started with another command, like a dev server
+// or a long job, move to the session servers. What a chat runs in its own window stays.
 async function tidy() {
-  const ports = await listeners()
-  const tmux = await windows([...new Set(ports.values())])
-  for (const window of new Map([...tmux.values()].map((window) => [window.id, window])).values()) {
-    if (window.session !== 'main' && window.group !== 'main') continue
-    if (!window.command || window.command.includes('claude')) continue
-    await run('tmux', ['move-window', '-d', '-s', window.id, '-t', '=servers:'])
-    console.log(`Moved ${window.name} out of the tabs`)
+  const format = '#{window_id}\t#{window_name}\t#{session_name}\t#{session_group}\t#{pane_start_command}'
+  const tmux = new Map()
+  for (const line of (await run('tmux', ['list-panes', '-a', '-F', format])).split('\n')) {
+    const [id, name, session, group, ...command] = line.split('\t')
+    if (!id || (session !== 'main' && group !== 'main')) continue
+    const window = tmux.get(id) ?? { name, commands: new Set() }
+    window.commands.add(command.join('\t'))
+    tmux.set(id, window)
+  }
+  for (const [id, { name, commands }] of tmux) {
+    if ([...commands].some((command) => !command || CHAT.test(command))) continue
+    await run('tmux', ['move-window', '-d', '-s', id, '-t', '=servers:'])
+    console.log(`Moved ${name} out of the tabs`)
+  }
+}
+
+// The windows of the session servers
+async function serverWindows() {
+  const out = await run('tmux', ['list-windows', '-t', '=servers', '-F', '#{window_id}\t#{pane_dead}\t#{window_name}'])
+  return out
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [id, dead, ...name] = line.split('\t')
+      return { id, dead: dead === '1', name: name.join('\t') }
+    })
+}
+
+const capture = (window) => run('tmux', ['capture-pane', '-p', '-J', '-t', window, '-S', '-300'])
+
+// Starts a repo's dev server in a window named after it, which stays when it fails until reap keeps its output
+async function start(repo) {
+  if (opening.has(repo)) return
+  opening.add(repo)
+  try {
+    if ((await serverWindows()).some(({ name, dead }) => name === repo && !dead)) return
+    failures.delete(repo)
+    const args = ['new-window', '-d', '-P', '-F', '#{window_id}', '-t', '=servers:', '-n', repo]
+    const id = (await run('tmux', [...args, '-c', join(CODE, repo), 'npm run dev'])).trim()
+    if (!id) throw new Error(`tmux didn't open a window for ${repo}`)
+    await run('tmux', ['set-option', '-w', '-t', id, 'remain-on-exit', 'failed'])
+  } finally {
+    opening.delete(repo)
+  }
+}
+
+// Closes the windows of the dev servers that failed, keeping their output for the page
+async function reap() {
+  for (const { id, dead, name } of await serverWindows()) {
+    if (!dead) continue
+    failures.set(name, (await capture(id)).replace(/\n{3,}/g, '\n\n').trimEnd())
+    await run('tmux', ['kill-window', '-t', id])
   }
 }
 
 async function keepTidy() {
+  await reap().catch((error) => console.error(error))
   await tidy().catch((error) => console.error(error))
   setTimeout(keepTidy, 5000)
 }
 
-// The GPU lock the repos' gpu-lock scripts share. A screenshot takes it only when it's free and nobody is queued, so it
-// never makes a GPU test wait for more than one screenshot
+// The GPU lock the repos' gpu-lock scripts share. A screenshot waits its turn in their queue, as they do, and holds the
+// lock for one screenshot, so a GPU test never waits for more than one
 const GPU = '/tmp/gpu-lock'
 const GPU_LOCK = `${GPU}/gpu.lock`
+const GPU_QUEUE = `${GPU}/queue`
 
 function alive(pid) {
   if (!pid) return false
@@ -189,9 +257,40 @@ function alive(pid) {
   }
 }
 
-function takeGpu() {
+const readOr = (file, fallback = '') => {
   try {
-    for (const dir of [GPU, `${GPU}/queue`]) {
+    return readFileSync(file, 'utf8').trim()
+  } catch {
+    return fallback
+  }
+}
+
+// Whether a ticket queued before this one is live: its waiter lives and rewrites it every few seconds
+function ahead(ticket) {
+  return readdirSync(GPU_QUEUE)
+    .filter((name) => name < ticket)
+    .some((name) => {
+      try {
+        const fresh = Date.now() - statSync(`${GPU_QUEUE}/${name}`).mtimeMs < 30_000
+        return fresh && alive(Number(name.split('-')[1]))
+      } catch {
+        return false
+      }
+    })
+}
+
+// A lock whose owner and command have exited, or that never got an owner
+function abandoned() {
+  const owner = readOr(`${GPU_LOCK}/owner`)
+  if (!owner) return Date.now() - statSync(GPU_LOCK).mtimeMs > 60_000
+  return !alive(Number(owner.split(' ')[0])) && !alive(-Number(readOr(`${GPU_LOCK}/group`)))
+}
+
+// Takes the lock once the tickets ahead are served; false once nobody has the page open
+async function takeGpu() {
+  const ticket = `${String(Date.now()).padStart(15, '0')}-${process.pid}`
+  try {
+    for (const dir of [GPU, GPU_QUEUE]) {
       try {
         mkdirSync(dir)
         chmodSync(dir, 0o1777)
@@ -199,21 +298,30 @@ function takeGpu() {
         if (error.code !== 'EEXIST') throw error
       }
     }
-    // a ticket counts while its waiter lives and rewrites it, every few seconds
-    const queued = readdirSync(`${GPU}/queue`).some((name) => {
-      try {
-        const fresh = Date.now() - statSync(`${GPU}/queue/${name}`).mtimeMs < 30_000
-        return fresh && alive(Number(name.split('-')[1]))
-      } catch {
-        return false
+    while (Date.now() - viewed < VIEWER_GONE) {
+      writeFileSync(`${GPU_QUEUE}/${ticket}`, 'servers-index screenshot\n')
+      if (!ahead(ticket)) {
+        try {
+          mkdirSync(GPU_LOCK)
+          writeFileSync(`${GPU_LOCK}/owner`, `${process.pid} ${new Date().toISOString()} servers-index screenshot\n`)
+          return true
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error
+          try {
+            if (abandoned()) rmSync(GPU_LOCK, { recursive: true, force: true })
+          } catch {}
+        }
       }
-    })
-    if (queued) return false
-    mkdirSync(GPU_LOCK)
-    writeFileSync(`${GPU_LOCK}/owner`, `${process.pid} ${new Date().toISOString()} servers-index screenshot\n`)
-    return true
-  } catch {
+      await sleep(2000)
+    }
     return false
+  } catch (error) {
+    console.error(`No GPU lock: ${error.message}`)
+    return false
+  } finally {
+    try {
+      rmSync(`${GPU_QUEUE}/${ticket}`, { force: true })
+    } catch {}
   }
 }
 
@@ -224,7 +332,14 @@ function releaseGpu() {
     }
   } catch {}
 }
-process.on('exit', releaseGpu)
+process.on('exit', () => {
+  releaseGpu()
+  try {
+    for (const name of readdirSync(GPU_QUEUE)) {
+      if (name.endsWith(`-${process.pid}`)) rmSync(`${GPU_QUEUE}/${name}`)
+    }
+  } catch {}
+})
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit())
 
 // The newest headless Chrome that puppeteer downloaded for the repos
@@ -314,7 +429,8 @@ async function screenshot(url) {
     tab = await devtools(targets.find((target) => target.type === 'page').webSocketDebuggerUrl)
     await tab.send('Page.enable')
     const loaded = tab.next('Page.loadEventFired')
-    await tab.send('Page.navigate', { url })
+    const { errorText } = await tab.send('Page.navigate', { url })
+    if (errorText) throw new Error(errorText)
     await Promise.race([loaded, sleep(15000)])
     await sleep(SHOT_WAIT)
     const { data } = await tab.send('Page.captureScreenshot', { format: 'webp', quality: 80 })
@@ -328,30 +444,125 @@ async function screenshot(url) {
   }
 }
 
-// The server whose screenshot is missing or oldest, if one is due, while the GPU is free
-async function shoot(list) {
-  if (shooting || Date.now() - viewed > VIEWER_GONE) return
-  const due = list
-    .filter((server) => {
-      const shot = shots.get(server.port)
-      if (!server.up) return false
-      return !shot || shot.pid !== server.pid || shot.path !== server.path || Date.now() - shot.time > SHOT_EVERY
-    })
-    .sort((a, b) => (shots.get(a.port)?.time ?? 0) - (shots.get(b.port)?.time ?? 0))[0]
-  if (!due || !takeGpu()) return
-  shooting = due.port
-  let image = shots.get(due.port)?.image
-  try {
-    image = await screenshot(`http://127.0.0.1:${due.port}${due.path}`)
-  } catch (error) {
-    console.error(`No screenshot of :${due.port}: ${error.message}`)
-  } finally {
-    releaseGpu()
-    shooting = null
-  }
-  shots.set(due.port, { image, time: Date.now(), pid: due.pid, path: due.path })
+// The file a server's screenshot is kept in: its repo, worktree and page, or its port when its repo is unknown
+function shotFile({ port, repo, worktree, path }) {
+  const parts = repo ? [repo, worktree, path.replace(/^\/+|\/+$/g, '')] : [`port-${port}`]
+  return `${parts.filter(Boolean).join('--').replace(/[^\w.-]/g, '_')}.webp`
 }
 
+function shotTime(file) {
+  try {
+    return Math.round(statSync(join(SHOTS, file)).mtimeMs)
+  } catch {
+    return null
+  }
+}
+
+// Takes a screenshot that's missing or asked for, after waiting for the GPU, while someone has the page open
+async function shoot(list) {
+  if (shooting || Date.now() - viewed > VIEWER_GONE) return
+  const due = list.find(
+    (server) =>
+      server.up &&
+      (retakes.has(server.file) || (!server.shot && !(Date.now() - (failed.get(server.file) ?? 0) < SHOT_RETRY))),
+  )
+  if (!due) return
+  shooting = { file: due.file, taking: false }
+  try {
+    if (!(await takeGpu())) return
+    try {
+      // the port may have changed hands while waiting
+      if ((await listeners()).get(due.port) !== due.pid || !(await listening(due.port))) return
+      shooting.taking = true
+      const image = await screenshot(`http://127.0.0.1:${due.port}${due.path}`)
+      mkdirSync(SHOTS, { recursive: true })
+      writeFileSync(join(SHOTS, `.${due.file}`), image)
+      renameSync(join(SHOTS, `.${due.file}`), join(SHOTS, due.file))
+      retakes.delete(due.file)
+      failed.delete(due.file)
+    } finally {
+      releaseGpu()
+    }
+  } catch (error) {
+    retakes.delete(due.file)
+    failed.set(due.file, Date.now())
+    console.error(`No screenshot of :${due.port}: ${error.message}`)
+  } finally {
+    shooting = null
+  }
+}
+
+const visitName = ({ port, repo, worktree }) => (repo ? [repo, worktree].filter(Boolean).join('/') : `port-${port}`)
+
+function saveVisits(visits) {
+  mkdirSync(SHOTS, { recursive: true })
+  writeFileSync(`${VISITS}.new`, JSON.stringify(visits, null, 2) + '\n')
+  renameSync(`${VISITS}.new`, VISITS)
+}
+
+function readVisits() {
+  let visits
+  try {
+    visits = JSON.parse(readFileSync(VISITS, 'utf8'))
+  } catch {
+    visits = { counts: {} }
+  }
+  const day = new Date().toDateString()
+  if (visits.day !== day) {
+    visits = { day, ranking: { ...visits.counts }, counts: visits.counts }
+    saveVisits(visits)
+  }
+  return visits
+}
+
+function countVisit(name) {
+  const visits = readVisits()
+  visits.counts[name] = (visits.counts[name] ?? 0) + 1
+  saveVisits(visits)
+}
+
+// The repos of ~/Code with a dev script, without links and git worktrees, and the port the script names if it's one the
+// index doesn't cover
+function projects() {
+  const found = []
+  for (const entry of readdirSync(CODE, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      const dir = join(CODE, entry.name)
+      const { dev } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).scripts
+      if (!dev || !statSync(join(dir, '.git')).isDirectory()) continue
+      const port = Number(/(?:\bPORT=|\s(?:-p|-l|--port|--listen)[ =])(?:\S*:)?(\d{4,5})\b/.exec(dev)?.[1])
+      found.push({ repo: entry.name, otherPort: port && !PORTS.includes(port) ? port : undefined })
+    } catch {}
+  }
+  return found
+}
+
+// The repos whose dev server isn't among the running ones, in the same order as them
+async function stopped(running) {
+  const up = new Set(running.filter((server) => !server.worktree).map((server) => server.repo))
+  const tmux = await serverWindows()
+  const { ranking } = readVisits()
+  const list = projects()
+    .filter(({ repo }) => !up.has(repo))
+    .map(({ repo, otherPort }) => {
+      const window = tmux.find(({ name, dead }) => name === repo && !dead)?.id
+      const file = ['/', '/docs/', '/website/'].map((path) => shotFile({ repo, path })).find(shotTime)
+      return {
+        repo,
+        otherPort,
+        window,
+        starting: Boolean(window) || opening.has(repo),
+        failed: failures.has(repo),
+        shot: file ? `shot/${file}?t=${shotTime(file)}` : null,
+      }
+    })
+  startable = new Set(list.filter((project) => !project.otherPort).map((project) => project.repo))
+  for (const { window } of list) if (window) consoles.add(window)
+  return list.sort((a, b) => (ranking[b.repo] ?? 0) - (ranking[a.repo] ?? 0) || a.repo.localeCompare(b.repo))
+}
+
+// The ports' servers, the most visited before today first, then by port
 async function servers() {
   const [ports, up] = await Promise.all([listeners(), Promise.all(PORTS.map(listening))])
   const pids = [...new Set(ports.values())]
@@ -359,29 +570,33 @@ async function servers() {
   const [cwds, tmux] = await Promise.all([Promise.resolve(folders).then((out) => fields(out, 'n')), windows(pids)])
   const list = await Promise.all(
     PORTS.map(async (port, i) => {
-      if (!up[i]) {
-        shots.delete(port)
-        return { port, up: false }
-      }
+      if (!up[i]) return { port, up: false }
       const pid = ports.get(port)
       const cwd = cwds.get(pid)
       const window = tmux.get(pid)
-      const shot = shots.get(port)
-      const path = await page(port)
-      return {
+      const server = {
         port,
         up: true,
         pid,
         ...(cwd ? describe(cwd) : { repo: window?.name }),
-        path,
+        path: await page(port),
         window: window?.session === 'servers' ? window.id : undefined,
-        shot: shot?.image ? shot.time : null,
-        shooting: shooting === port,
       }
+      server.file = shotFile(server)
+      const time = shotTime(server.file)
+      server.shot = time ? `shot/${server.file}?t=${time}` : null
+      server.shooting = shooting?.file === server.file ? (shooting.taking ? 'taking' : 'waiting') : null
+      server.retaking = retakes.has(server.file)
+      return server
     }),
   )
   consoles = new Set(list.map((server) => server.window).filter(Boolean))
-  return list
+  const running = list.filter((server) => server.up)
+  files = new Map(running.map((server) => [server.port, server.file]))
+  names = new Map(running.map((server) => [server.port, visitName(server)]))
+  const { ranking } = readVisits()
+  const count = (server) => ranking[names.get(server.port)] ?? 0
+  return list.sort((a, b) => count(b) - count(a) || a.port - b.port)
 }
 
 function send(response, status, type, body) {
@@ -402,19 +617,51 @@ createServer(async (request, response) => {
       const list = await servers()
       viewed = Date.now()
       shoot(list)
-      return send(response, 200, 'application/json', JSON.stringify(list))
+      return send(response, 200, 'application/json', JSON.stringify({ servers: list, stopped: await stopped(list.filter((server) => server.up)) }))
     }
-    const shot = /^\/shot\/(\d+)$/.exec(url.pathname)
+    const starts = /^\/start\/([^/]+)$/.exec(url.pathname)
+    if (starts && request.method === 'POST') {
+      // It runs a command, so only from the index's own page
+      if (request.headers.origin !== undefined && new URL(request.headers.origin).host !== request.headers.host) {
+        return send(response, 403, 'text/plain', 'Not from this page\n')
+      }
+      const repo = decodeURIComponent(starts[1])
+      if (!startable.has(repo)) return send(response, 404, 'text/plain', 'No such stopped dev server\n')
+      await start(repo)
+      return send(response, 202, 'text/plain', 'Starting\n')
+    }
+    const shot = /^\/shot\/([\w-][\w.-]*\.webp)$/.exec(url.pathname)
     if (shot) {
-      const image = shots.get(Number(shot[1]))?.image
-      if (!image) return send(response, 404, 'text/plain', 'No screenshot\n')
+      let image
+      try {
+        image = readFileSync(join(SHOTS, shot[1]))
+      } catch {
+        return send(response, 404, 'text/plain', 'No screenshot\n')
+      }
       response.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'max-age=31536000, immutable' })
       return response.end(image)
     }
+    const retake = /^\/retake\/(\d+)$/.exec(url.pathname)
+    if (retake && request.method === 'POST') {
+      const file = files.get(Number(retake[1]))
+      if (!file) return send(response, 404, 'text/plain', 'No such dev server\n')
+      retakes.add(file)
+      failed.delete(file)
+      return send(response, 202, 'text/plain', 'Retaking\n')
+    }
+    const visit = /^\/visit\/(\d+)$/.exec(url.pathname)
+    if (visit && request.method === 'POST') {
+      const name = names.get(Number(visit[1]))
+      if (!name) return send(response, 404, 'text/plain', 'No such dev server\n')
+      countVisit(name)
+      return send(response, 202, 'text/plain', 'Counted\n')
+    }
     if (url.pathname === '/console') {
+      const failure = failures.get(url.searchParams.get('failed'))
+      if (failure !== undefined) return send(response, 200, 'text/plain; charset=utf-8', failure + '\n')
       const window = url.searchParams.get('window')
       if (!consoles.has(window)) return send(response, 404, 'text/plain', 'No such dev server\n')
-      const out = await run('tmux', ['capture-pane', '-p', '-J', '-t', window, '-S', '-300'])
+      const out = await capture(window)
       return send(response, 200, 'text/plain; charset=utf-8', out.trimEnd() + '\n')
     }
     send(response, 404, 'text/plain', 'Not found\n')
@@ -514,6 +761,45 @@ const PAGE = `<!doctype html>
     place-items: center;
     color: var(--faint);
   }
+  .shot span.badge {
+    inset: 8px 8px auto auto;
+    display: block;
+    padding: 2px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 4px;
+    background: rgba(2, 4, 5, 0.8);
+    color: var(--teal);
+    font-size: 12px;
+  }
+  .server { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+  .server .console { -webkit-user-select: text; user-select: text; }
+  .menu {
+    position: fixed;
+    z-index: 10;
+    min-width: 200px;
+    padding: 4px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5), 0 0 18px rgba(45, 212, 191, 0.08);
+  }
+  .menu button {
+    display: block;
+    width: 100%;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .menu button:hover, .menu button:focus-visible { outline: none; background: rgba(94, 234, 212, 0.1); color: var(--bright); }
+  .menu button:disabled { background: none; color: var(--faint); cursor: default; }
+  .menu hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line); }
+  @media (pointer: coarse) { .menu button { padding: 12px 16px; } }
   .bar { display: flex; align-items: center; gap: 12px; padding: 12px; }
   .name {
     flex: 1;
@@ -566,6 +852,40 @@ const PAGE = `<!doctype html>
     overflow-wrap: anywhere;
   }
   .empty { color: var(--muted); }
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 40px 0 16px;
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 700;
+  }
+  h2::after { content: ''; flex: 1; height: 1px; background: linear-gradient(90deg, var(--line-strong), transparent); }
+  .stopped .shot {
+    background:
+      radial-gradient(circle at 50% 50%, rgba(148, 163, 184, 0.12), transparent 65%),
+      radial-gradient(rgba(148, 163, 184, 0.2) 1px, transparent 1px) 0 0 / 16px 16px, var(--bg-deep);
+  }
+  .stopped .shot img { opacity: 0.75; filter: grayscale(1); }
+  .stopped .shot span { color: var(--muted); }
+  .stopped.failed .shot span { border-color: rgba(240, 171, 252, 0.5); color: #f0abfc; }
+  .stopped .name { color: var(--text); }
+  .stopped .name::before { color: var(--muted); text-shadow: none; }
+  .stopped .name:hover { color: var(--text); text-decoration: none; }
+  .start {
+    flex: none;
+    padding: 0 12px;
+    border: 1px solid var(--teal-deep);
+    border-radius: 4px;
+    background: none;
+    color: var(--teal);
+    font: inherit;
+    cursor: pointer;
+  }
+  .start:hover:not(:disabled), .start:focus-visible { background: var(--teal-deep); color: var(--bg-deep); }
+  .start:disabled { border-color: var(--line); color: var(--faint); cursor: default; }
+  @media (pointer: coarse) { .start { padding: 8px 16px; } }
 </style>
 </head>
 <body>
@@ -576,7 +896,10 @@ const PAGE = `<!doctype html>
   </header>
   <div class="grid" id="servers"></div>
   <p class="empty" id="empty" hidden>No dev server is running.</p>
+  <h2 id="stopped-title" hidden>stopped</h2>
+  <div class="grid" id="stopped"></div>
 </main>
+<div class="menu" id="menu" role="menu" hidden></div>
 <script>
   const list = document.getElementById('servers')
   const status = document.getElementById('status')
@@ -587,7 +910,7 @@ const PAGE = `<!doctype html>
   function card(port) {
     const el = document.createElement('article')
     el.className = 'server'
-    el.dataset.port = port
+    el.dataset.port = el.dataset.key = port
     el.innerHTML =
       '<a class="shot" tabindex="-1"><span></span></a>' +
       '<div class="bar"><a class="name"></a><button class="toggle" type="button"></button><a class="port"></a></div>' +
@@ -595,46 +918,198 @@ const PAGE = `<!doctype html>
     // the port opens the server's root, the rest the page shown
     el.querySelector('.port').href = origin(port) + '/'
     el.querySelector('.port').textContent = ':' + port
-    el.querySelector('.toggle').onclick = () => {
-      shown.has(port) ? shown.delete(port) : shown.add(port)
-      showConsole(el)
+    el.querySelector('.toggle').onclick = () => toggleConsole(el)
+    return el
+  }
+
+  function toggleConsole(el) {
+    const { key } = el.dataset
+    shown.has(key) ? shown.delete(key) : shown.add(key)
+    showConsole(el)
+  }
+
+  const stoppedList = document.getElementById('stopped')
+
+  function stoppedCard(repo) {
+    const el = document.createElement('article')
+    el.className = 'server stopped'
+    el.dataset.key = repo
+    el.innerHTML =
+      '<div class="shot"><span></span></div>' +
+      '<div class="bar"><span class="name"></span><button class="toggle" type="button"></button>' +
+      '<button class="start" type="button"></button></div><pre class="console" hidden></pre>'
+    el.querySelector('.name').textContent = repo
+    el.querySelector('.toggle').onclick = () => toggleConsole(el)
+    const start = el.querySelector('.start')
+    start.onclick = async () => {
+      start.disabled = true
+      start.textContent = 'starting…'
+      await fetch('start/' + encodeURIComponent(repo), { method: 'POST' }).catch(() => {})
+      refresh()
     }
     return el
   }
+
+  function showStopped(projects) {
+    projects.forEach((project, i) => {
+      let el = [...stoppedList.children].find((child) => child.dataset.key === project.repo)
+      if (!el) el = stoppedCard(project.repo)
+      if (stoppedList.children[i] !== el) stoppedList.insertBefore(el, stoppedList.children[i] ?? null)
+      const button = el.querySelector('.start')
+      button.hidden = Boolean(project.otherPort)
+      button.disabled = project.starting
+      el.classList.toggle('failed', project.failed)
+      button.textContent = project.starting ? 'starting…' : project.failed ? 'retry' : 'start'
+      const box = el.querySelector('.shot')
+      const img = box.querySelector('img')
+      if (!project.shot) img?.remove()
+      else if (img?.getAttribute('src') !== project.shot) {
+        const next = img ?? box.insertBefore(new Image(), box.firstChild)
+        next.alt = ''
+        next.src = project.shot
+      }
+      const note = box.querySelector('span')
+      // over the whole frame only when it's all there is to show
+      note.classList.toggle('badge', Boolean(project.shot || !project.otherPort))
+      note.textContent =
+        project.otherPort ? 'uses port ' + project.otherPort + ', outside ${FIRST}–${LAST}'
+        : project.failed ? 'exited with an error'
+        : ''
+      note.hidden = !note.textContent
+      const query = project.window ? { window: project.window } : project.failed ? { failed: project.repo } : null
+      el.dataset.console = query ? new URLSearchParams(query) : ''
+      el.querySelector('.toggle').hidden = !query
+      if (!query) shown.delete(project.repo)
+      showConsole(el)
+    })
+    for (const el of [...stoppedList.children].slice(projects.length)) el.remove()
+    document.getElementById('stopped-title').hidden = !projects.length
+  }
+
+  // A beacon is sent even as the page is left
+  const visit = (port) => navigator.sendBeacon('visit/' + port)
+  for (const type of ['click', 'auxclick']) {
+    list.addEventListener(type, (event) => {
+      if (event.button < 2 && event.target.closest('a')) visit(event.target.closest('.server').dataset.port)
+    })
+  }
+
+  // The menu a right click or a long press opens on a card, in place of the browser's
+  const menu = document.getElementById('menu')
+
+  function openMenu(el, x, y) {
+    const port = Number(el.dataset.port)
+    const link = el.querySelector('.name').href
+    const toggle = el.querySelector('.toggle')
+    const items = [
+      [
+        'Open in new tab',
+        () => {
+          visit(port)
+          window.open(link, '_blank', 'noopener')
+        },
+      ],
+      ['Copy link', () => navigator.clipboard?.writeText(link).catch(() => {})],
+      null,
+      [el.dataset.busy ? 'Retaking the screenshot…' : 'Retake screenshot', retake, Boolean(el.dataset.busy)],
+    ]
+    if (!toggle.hidden) items.push([shown.has(el.dataset.key) ? 'Hide console' : 'Show console', () => toggle.click()])
+    menu.replaceChildren(
+      ...items.map((item) => {
+        if (!item) return document.createElement('hr')
+        const [label, action, disabled] = item
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.setAttribute('role', 'menuitem')
+        button.textContent = label
+        button.disabled = Boolean(disabled)
+        button.onclick = () => {
+          closeMenu()
+          action()
+        }
+        return button
+      }),
+    )
+    menu.hidden = false
+    // kept inside the window
+    const left = Math.min(x, innerWidth - menu.offsetWidth - 8)
+    const top = y + menu.offsetHeight + 8 > innerHeight ? y - menu.offsetHeight : y
+    menu.style.left = Math.max(8, left) + 'px'
+    menu.style.top = Math.max(8, top) + 'px'
+    menu.querySelector('button:not(:disabled)').focus({ preventScroll: true })
+
+    async function retake() {
+      el.dataset.busy = '1'
+      await fetch('retake/' + port, { method: 'POST' }).catch(() => {})
+      refresh()
+    }
+  }
+
+  function closeMenu() {
+    menu.hidden = true
+  }
+
+  list.addEventListener('contextmenu', (event) => {
+    const el = event.target.closest('.server')
+    // the browser's own menu for the console and selected text, to copy them
+    if (!el || event.target.closest('.console') || getSelection().toString()) return closeMenu()
+    event.preventDefault()
+    let { clientX: x, clientY: y } = event
+    if (!x && !y) ({ left: x, bottom: y } = el.querySelector('.name').getBoundingClientRect())
+    openMenu(el, x, y)
+  })
+  document.addEventListener('pointerdown', (event) => menu.contains(event.target) || closeMenu())
+  for (const type of ['scroll', 'resize', 'blur']) addEventListener(type, closeMenu, { passive: true })
+  menu.addEventListener('keydown', (event) => {
+    const buttons = [...menu.querySelectorAll('button:not(:disabled)')]
+    const at = buttons.indexOf(document.activeElement)
+    if (event.key === 'Escape') closeMenu()
+    else if (event.key === 'ArrowDown') buttons[(at + 1) % buttons.length].focus()
+    else if (event.key === 'ArrowUp') buttons[(at - 1 + buttons.length) % buttons.length].focus()
+    else return
+    event.preventDefault()
+  })
 
   function showShot(el, server) {
     const box = el.querySelector('.shot')
     const note = box.querySelector('span')
     let img = box.querySelector('img')
-    if (server.shot && img?.dataset.time !== String(server.shot)) {
+    if (server.shot && img?.getAttribute('src') !== server.shot) {
       // swapped in once loaded, so the old one stays up meanwhile
       const next = new Image()
       next.alt = ''
-      next.dataset.time = server.shot
       next.onload = () => (img ? img.replaceWith(next) : box.prepend(next))
-      next.src = 'shot/' + server.port + '?t=' + server.shot
+      next.src = server.shot
     }
-    note.hidden = Boolean(server.shot)
-    note.textContent = server.shooting ? 'taking a screenshot…' : 'no screenshot yet'
+    if (!server.shot) img?.remove()
+    const busy = Boolean(server.shooting || server.retaking)
+    el.dataset.busy = busy ? '1' : ''
+    // over the whole frame without a screenshot, in its corner while one is retaken
+    note.hidden = Boolean(server.shot) && !busy
+    note.classList.toggle('badge', Boolean(server.shot))
+    note.textContent =
+      server.shooting === 'taking' ? 'taking a screenshot…'
+      : busy ? 'waiting for the GPU…'
+      : 'no screenshot yet'
   }
 
   async function showConsole(el) {
     const pre = el.querySelector('.console')
-    const open = shown.has(Number(el.dataset.port))
+    const open = shown.has(el.dataset.key)
     el.querySelector('.toggle').textContent = open ? '[hide console]' : '[console]'
     pre.hidden = !open
     if (!open) return
     const atEnd = !pre.textContent || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24
-    const response = await fetch('console?window=' + encodeURIComponent(el.dataset.window))
+    const response = await fetch('console?' + el.dataset.console)
     const text = response.ok ? await response.text() : 'The console is gone.'
     if (text !== pre.textContent) pre.textContent = text
     if (atEnd) pre.scrollTop = pre.scrollHeight
   }
 
   async function refresh() {
-    let servers
+    let servers, stopped
     try {
-      servers = await (await fetch('servers.json')).json()
+      ;({ servers, stopped } = await (await fetch('servers.json')).json())
     } catch {
       status.textContent = 'the index is unreachable, retrying…'
       status.hidden = false
@@ -655,14 +1130,15 @@ const PAGE = `<!doctype html>
         name.append(worktree)
       }
       el.querySelector('.shot').href = el.querySelector('.name').href = origin(server.port) + server.path
-      el.dataset.window = server.window ?? ''
+      el.dataset.console = server.window ? new URLSearchParams({ window: server.window }) : ''
       el.querySelector('.toggle').hidden = !server.window
-      if (!server.window) shown.delete(server.port)
+      if (!server.window) shown.delete(String(server.port))
       showShot(el, server)
       showConsole(el)
     })
     for (const el of [...list.children].slice(up.length)) el.remove()
     document.getElementById('empty').hidden = up.length > 0
+    showStopped(stopped)
   }
 
   refresh()

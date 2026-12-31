@@ -106,7 +106,7 @@ M4 base model rose from €729 at launch to €979.
 ```
  Android (Claude app, Termius, Chrome) ─┐                ┌─ Mac mini, always on
                                         ├── Tailscale ───┤   tmux → Claude Code sessions (Remote Control on)
- MacBook (claude.ai/code, VS Code,      │                │   dev servers on localhost:5173–5180, one per repo
+ MacBook (claude.ai/code, VS Code,      │                │   dev servers on localhost:5173–5199, one per repo
    Tabby) ──────────────────────────────┘                │   node-webgpu tests, one at a time (GPU lock)
                                                          └─ tailscale serve → https://mini.<tailnet>.ts.net:<port>
 ```
@@ -302,14 +302,14 @@ Download the dotfiles as a zip (see [README.md](README.md)), unzip them, and in 
    - **DNS:** turn on MagicDNS and HTTPS certificates.
    - **Settings → Device management:** turn on device approval, so new devices need your OK.
    - **Access controls:** replace the default allow-all policy with this one. Your devices can reach the mini, but the
-     mini can't reach them. Port 22 is SSH, 5900 is Screen Sharing, 5173–5180 are the dev servers, 5000 is their
+     mini can't reach them. Port 22 is SSH, 5900 is Screen Sharing, 5173–5199 are the dev servers, 5000 is their
      index, and the UDP range is Mosh.
      ```json
      {
        "tagOwners": { "tag:mini": ["autogroup:owner", "autogroup:admin"] },
        "grants": [
          { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"] },
-         { "src": ["autogroup:member"], "dst": ["tag:mini"], "ip": ["tcp:22", "tcp:5900", "tcp:5000", "tcp:5173-5180", "udp:60000-61000"] }
+         { "src": ["autogroup:member"], "dst": ["tag:mini"], "ip": ["tcp:22", "tcp:5900", "tcp:5000", "tcp:5173-5199", "udp:60000-61000"] }
        ]
      }
      ```
@@ -320,7 +320,7 @@ Download the dotfiles as a zip (see [README.md](README.md)), unzip them, and in 
    ```
    It does everything marked **Script** in this guide. When `tailscale up` prints a link, open it and approve the
    device; the mini is then `mini.<tailnet>.ts.net`. The Tailscale daemon starts at boot, before anyone logs in, and
-   tagged devices never expire off the network. It doesn't update itself; `./setup-mac-mini.sh --update` does (step 14).
+   tagged devices never expire off the network. It doesn't update itself; `./update-mac-mini.sh` does (step 14).
 3. On the phone, install Tailscale from the Play Store, sign in with the same account and turn it on. Then approve it,
    since device approval is on: at login.tailscale.com → Machines, choose Approve from the phone's ⋯ menu. Until then
    the phone can't reach the mini, so the script waits for it before the SSH keys.
@@ -375,19 +375,20 @@ github.com/login/device on the phone or the MacBook, enter the code it shows and
 - If the repo has GPU tests, run them once through its lock over SSH, from the MacBook:
   `ssh mini 'cd ~/Code/<repo> && node scripts/gpu-lock.js -- npm test'`. It's the real check that SSH sessions get the
   mini's GPU.
-- **Ports:** each repo's dev server gets its own port from 5173 to 5180. Pin it in the repo's Vite config, so its
+- **Ports:** each repo's dev server gets its own port from 5173 to 5199. Pin it in the repo's Vite config, so its
   address never changes:
   ```js
   server: { port: 5174, strictPort: true },
   ```
   Without `strictPort`, Vite counts the port as taken, since `tailscale serve` listens on it on the tailnet address,
-  and moves on past 5180, where the tailnet can't reach it.
+  and moves on past 5199, where the tailnet can't reach it.
 
 ### 9. Claude Code
 
 **Script:** `setup-mac-mini.sh` installs Claude Code for `agent`, in `~/.local/bin`, where it updates itself. It also
 writes:
 - `agent`'s `~/.claude/settings.json`, adding these when they're missing and keeping everything else:
+  - `model: "opus"`, set again at each run: new chats start with the latest Opus.
   - `remoteControlAtStartup`: every chat in a window shows up in the Claude app without typing `/remote-control`.
   - `inputNeededNotifEnabled` pushes to your phone when a permission prompt or a question waits, and
     `agentPushNotifEnabled` lets Claude push when it decides to, typically when a long task finishes. Both need Remote
@@ -404,8 +405,13 @@ writes:
   - Claude's own file tools can't read credentials. A script could still read them, which is why Claude runs as a
     separate user with nothing valuable on it.
   - Every `git push` asks you first, on your phone. Remove that rule if it gets tedious.
+- Codex runs without its sandbox, like Claude: the sandbox hides the GPU, so Metal and WebGPU find no device in it,
+  and no setting lets the GPU through. So a command either one runs can read credentials, which is why both run as
+  `agent`. The script removes any `/etc/codex/requirements.toml`, whose rules would keep the sandbox on, and restarts
+  `agent`'s Codex, which keeps the sandbox it started with.
 - The rules for Claude on this machine, [CLAUDE.md](CLAUDE.md) followed by [CLAUDE-mac-mini.md](CLAUDE-mac-mini.md), in
-  `~/.claude/CLAUDE.md` for both users, with your tailnet name filled in.
+  `~/.claude/CLAUDE.md` for both users, with your tailnet name filled in. `agent`'s `~/.codex/AGENTS.md` links to it,
+  so Codex follows the same rules, and Codex reads a repo's `CLAUDE.md` when it has no `AGENTS.md`.
 
 **Script:** `setup-mac-mini.sh` runs `claude auth login` as `agent`, unless it's logged in already: open the link it
 prints, approve with your claude.ai account (not an API key), and paste the code back. Check it afterwards with
@@ -414,10 +420,18 @@ prints, approve with your claude.ai account (not an API key), and paste the code
 - Don't use an API key: Remote Control only works with a claude.ai login.
 
 **Codex:** `setup-mac-mini.sh` installs OpenAI's Codex CLI with Homebrew for both users, sets `agent`'s default model
-to `gpt-6.3-astra` in `~/.codex/config.toml`, and runs `codex login --device-auth` as `agent`, unless it's logged in
+to `gpt-6.3-astra`, no sandbox, and auto-review, which answers the approvals Codex asks for and blocks risky ones, in
+`~/.codex/config.toml`, and runs `codex login --device-auth` as `agent`, unless it's logged in
 already. Turn on device code login in ChatGPT's security settings first, then open the link it prints on the phone or
 the MacBook and enter the code. The login is saved in `~/.codex/auth.json`, since `agent` has no keychain, which
 Claude's file tools can't read. `trust-code.py` trusts `~/Code` and its repos for Codex too, so it doesn't ask.
+Codex's chat stays inline, in tmux's scrollback, with `tui.fullscreen_transcript = false`: its full-screen view takes
+the mouse and redraws a link under the pointer, so Tabby can lose the link and a click opens nothing. Inline, Codex
+leaves the mouse to tmux, and Tabby opens a link you click on the MacBook, as it does in Claude. Codex can still open
+a link itself, in the mini's default browser, so the script makes `agent`'s default browser
+`~/Applications/No Browser.app`, a hidden app that drops every link. macOS asks on the screen before an app becomes
+the default browser, so the script writes the choice to LaunchServices' settings and restarts `agent`'s `lsd` to read
+them.
 
 Bring your Claude memory over from the MacBook, for each repo. Its folder name follows the repo path, which changes
 because the user is `agent`:
@@ -439,9 +453,10 @@ chats in VS Code's panel have no window.
 - `~/mini-up.sh`, which waits for the internet, then starts the main chat in the window `claude` and Codex in the
   window `codex`, once `agent` is logged in to it, both in `~/Code`, and in
   the session `servers` the index of the dev servers and the dev server of each repo in its `serve=(...)` list, in a
-  window named after the repo, skipping what's already running. The index also moves there, within seconds, a dev
-  server opened among the tabs. A launchd job runs it as `agent` at every boot and every 3 minutes after, so the main
-  chat or a listed dev server that stops comes back. It runs in `agent`'s login context, where tmux and its chats
+  window named after the repo, skipping what's already running. The index also moves there, within seconds, any
+  window opened among the tabs that runs neither a chat nor a shell, like a dev server or a long job. A launchd job
+  runs it as `agent` at every boot and every 3 minutes after, so the main chat or a listed dev server that stops comes
+  back. It runs in `agent`'s login context, where tmux and its chats
   reach the services of its GUI session, like `gputoolsserviced`. To stop a dev server for good, take its repo off the
   list in `setup-mac-mini.sh` and close its window: `tmux kill-window -t servers:<repo>`. You can also run it
   yourself: `zsh -l ~/mini-up.sh`.
@@ -514,7 +529,6 @@ tapping a tab opens its window. On the phone, `<` or `>` at its edges means more
 | `Ctrl-n` | A new chat |
 | `Ctrl-t` | A new shell, in `~/Code` |
 | `Ctrl-w` | Close this window, after a `y`: whatever runs in it stops |
-| `Ctrl-f` | Fit the window to this device again |
 | `⌃⌥←` / `⌃⌥→` | The previous / next tab, from the MacBook |
 | `Ctrl-b ,` | Rename this window |
 | `Ctrl-b [` | Scroll back in a shell; `q` stops |
@@ -553,7 +567,7 @@ and none of its background agents is still running. Its window then shows `!` on
 opens it.
 - Both devices can show the same chat. They then share its screen and scrolling, so use one at a time.
 - A window takes the size of the device that last pressed a key in it. The other device sees it cut off, or small with
-  dots around it, until it presses a key there: `Ctrl-f` does that without typing into the chat.
+  dots around it, until it presses a key there.
 
 **Long tasks and ultracode**
 
@@ -589,19 +603,25 @@ the session `servers`, out of the tabs, which keeps running after you disconnect
 tmux new-window -d -t servers: -n <repo> -c ~/Code/<repo> "npm run dev"
 ```
 `https://mini.<tailnet>.ts.net:5000` lists the running dev servers, each with its repo, screenshot, link and
-output. To watch them in tmux instead: `tmux attach -t servers`, and `Ctrl-b d` to leave.
+output, and below them the stopped ones: the repos in `~/Code` with a `dev` script, each with a Start button that
+opens that window for you. One that exits with an error shows its last output. Git worktrees aren't listed, and a repo
+whose script uses a port outside 5173–5199 has no button. To watch them in tmux instead: `tmux attach -t servers`, and `Ctrl-b d` to leave.
 - The screenshots come from the headless Chrome that puppeteer downloads into `agent`'s `~/.cache/puppeteer` for the
-  repos that use it; without one, the page shows none. It renders on the GPU, so it takes the GPU lock the repos
-  share, for a few seconds per screenshot, only when the lock is free and nobody is queued, and only while the page
-  is open: each server's screenshot is redone every 5 minutes, and when it restarts.
+  repos that use it; without one, the page shows none. It renders on the GPU, so while the page is open it waits its
+  turn in the queue of the GPU lock the repos share, like their tests, and holds the lock for a few seconds per
+  screenshot. Each is saved in `agent`'s `~/.cache/servers-index/`, named after its repo, and kept across restarts:
+  it's taken only when missing, or again from the menu a right click or a long press opens on its card.
+- The servers you open most from this page come first, in an order updated once a day. It counts the clicks on its
+  links, per repo and worktree, in `visits.json` in the same folder; delete it to start over. Opening a server's
+  address directly isn't counted.
 - A server that lists the repo's files, like `serve`, shows the repo's `website/` instead, when it has one: its
   screenshot and link. Its port still links to the file listing.
 
 **Claude's keys in tmux**
 - A new line in a prompt: Ctrl+J.
 - Claude's Ctrl+B, which sends a running command to the background: press Ctrl-b twice, since tmux takes the first.
-- tmux takes Ctrl+N, Ctrl+T, Ctrl+W and Ctrl+F, so Claude and the shell never get them. ↓ does what Ctrl+N did;
-  in Tabby, ⌥⌫ deletes a word. Claude's task list (Ctrl+T) and Find in `claude agents` (Ctrl+F) are out of reach.
+- tmux takes Ctrl+N, Ctrl+T and Ctrl+W, so Claude and the shell never get them. ↓ does what Ctrl+N did; in Tabby,
+  ⌥⌫ deletes a word. Claude's task list (Ctrl+T) is out of reach.
 - A garbled screen: Ctrl+L redraws it.
 
 ### 11. Seeing results
@@ -619,7 +639,7 @@ Without VS Code, run `ssh -N -L <port>:localhost:<port> mini` and open `http://l
 
 **On the phone: `tailscale serve`**
 
-**Script:** `setup-mac-mini.sh` publishes ports 5173–5180 with `tailscale serve`, each at the same port on the mini's
+**Script:** `setup-mac-mini.sh` publishes ports 5173–5199 with `tailscale serve`, each at the same port on the mini's
 tailnet address, where only your devices can reach it. Open a repo's dev server at
 `https://mini.<tailnet>.ts.net:<port>/` in Chrome, or pick it at `https://mini.<tailnet>.ts.net:5000`, which lists
 the running ones; `tailscale serve status` shows what's published.
@@ -650,10 +670,10 @@ over SSH, where Mosh looks for it.
 ### 14. Maintenance
 
 - **Weekly updates:** as `<you>` (`mini-admin`, which lands in your own tmux session `admin`), in the dotfiles folder,
-  run `./setup-mac-mini.sh --update`. It runs `brew update && brew upgrade`, then lets the new
-  Mosh (and the lamp's Node) through the firewall again and reinstalls
-  the Tailscale daemon, which Homebrew doesn't update. Restarting Tailscale can drop SSH sessions over it for a moment.
-  Claude Code updates itself (check with `claude doctor` in a shell window of `mini`).
+  run `./update-mac-mini.sh`. It runs `brew update && brew upgrade`, then lets the new Mosh (and the lamp's Node)
+  through the firewall again, reinstalls the Tailscale daemon, which Homebrew doesn't update, and gives `agent` its
+  own copy of a new Blender, with the Blender MCP's add-on. Restarting Tailscale can drop SSH sessions over it for a
+  moment. Claude Code updates itself (check with `claude doctor` in a shell window of `mini`).
 - **macOS updates:** the mini downloads them by itself and installs the ones that don't need a restart. Install the
   rest when it suits you: `sudo softwareupdate --install --all --restart`.
 - **Planned restart:** `sudo reboot`.

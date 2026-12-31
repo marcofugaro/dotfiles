@@ -10,7 +10,8 @@ in another city.
   needs an admin (Homebrew installs and upgrades, the firewall, launchd, Tailscale, SSH), give me the exact command to
   run from my admin account instead of trying a workaround.
 - tmux session `main` holds the main chat (window `claude`), Codex (window `codex`) and the other chats. Session `servers`, out of my tabs,
-  holds the dev servers (see Dev servers).
+  holds the dev servers (see Dev servers) and long jobs. A window in `main` that runs anything but a chat or a shell
+  moves to `servers` within seconds.
 
 ## Talking to me
 
@@ -19,21 +20,21 @@ in another city.
 
 ## Dev servers
 
-`https://mini.<tailnet>.ts.net:5000` lists every dev server running on a port from 5173 to 5180, with a screenshot,
-a link and its output. It runs in the window `index` of tmux session `servers`, and moves there within seconds a dev
+`https://mini.<tailnet>.ts.net:5000` lists every dev server running on a port from 5173 to 5199, with a screenshot,
+a link and its output, and the stopped repos of `~/Code` with a `dev` script, with a button to start each. It runs in the window `index` of tmux session `servers`, and moves there within seconds a dev
 server opened in `main`. launchd runs `~/mini-up.sh` at boot and every 3 minutes: it starts the main chat, the index
 and the dev servers of the repos in its `serve=(...)` list, and restarts any that stopped.
 
 To add a project to the list:
 1. Check its server isn't running already: its window in `tmux list-windows -t '=servers'`, or
-   `lsof -nP -iTCP:5173-5180 -sTCP:LISTEN`. Each repo in `~/Code` runs at most one dev server; never stop another
+   `lsof -nP -iTCP:5173-5199 -sTCP:LISTEN`. Each repo in `~/Code` runs at most one dev server; never stop another
    repo's.
-2. Pick a port from 5173 to 5180 that no other repo runs on or pins:
-   `grep -nE '517[3-9]|5180' ~/Code/*/vite.config.* ~/Code/*/package.json`. A server on any other port doesn't show
+2. Pick a port from 5173 to 5199 that no other repo runs on or pins:
+   `grep -nE '51(7[3-9]|[89][0-9])' ~/Code/*/vite.config.* ~/Code/*/package.json`. A server on any other port doesn't show
    on the index, and the tailnet can't reach it.
 3. Pin the port in the repo, on `localhost`, so the server fails rather than move: for Vite,
    `server: { port: <port>, strictPort: true }` in its config, since without `strictPort` Vite counts every port from
-   5173 to 5180 as taken by `tailscale serve` and moves past 5180. For a folder of static files, `serve` in its
+   5173 to 5199 as taken by `tailscale serve` and moves past 5199. For a folder of static files, `serve` in its
    devDependencies and a `dev` script like `serve -l tcp://127.0.0.1:<port> --no-port-switching`. Either way,
    `npm run dev` starts it.
 4. Start it in a window named after the repo:
@@ -46,8 +47,9 @@ To add a project to the list:
 
 Restart a dev server in its own window (`tmux respawn-window -k -t servers:<repo>`) rather than starting another. Stop
 one with `tmux kill-window -t servers:<repo>`, after taking a listed repo off the list, or launchd starts it again.
-Read a server's output with `tmux capture-pane -p -t servers:<repo>`. While the index is open, its screenshots hold
-the GPU lock for a few seconds each, only when the lock is free and nobody is queued.
+Read a server's output with `tmux capture-pane -p -t servers:<repo>`. While the index is open, it screenshots each
+server that has none, queueing for the GPU lock like a test and holding it a few seconds each. Screenshots are kept in
+`~/.cache/servers-index/`, named after the repo; delete one to have it retaken.
 
 ## Showing me results
 
@@ -70,14 +72,15 @@ the GPU lock for a few seconds each, only when the lock is free and nobody is qu
   nobody can click.
 - The Blender MCP's `*_for_cli` tools open a `.blend` file in background Blender for each call. The others need a
   running Blender: start one in the background, in a tmux window named `blender`, and close it when you're done:
-  `tmux new-window -d -t '=main:' -n blender '~/.local/bin/blender -b [file.blend] -c blender_mcp'`. It serves every
+  `tmux new-window -d -t '=servers:' -n blender '~/.local/bin/blender -b [file.blend] -c blender_mcp'`. It serves every
   chat on port 9876, so check for the window first. Tools that need Blender's window, like screenshots, don't work
   here.
 
 ## Working in parallel
 
-- Run long jobs in tmux or in the background: my connection can drop at any moment, and VS Code's terminals close
-  with it.
+- Run long jobs in the background or in a window of tmux session `servers`, out of my tabs:
+  `tmux new-window -d -t '=servers:' -n <name> -c <folder> '<command>'`. My connection can drop at any moment, and VS
+  Code's terminals close with it.
 
 ## Status lamp
 

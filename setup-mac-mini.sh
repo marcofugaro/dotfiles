@@ -3,8 +3,9 @@
 # Stop the whole script on Ctrl+C, even when the interrupted command catches it
 trap 'exit 130' INT
 
-# Colors and headings for the output
+# Colors and headings for the output, and the helpers shared with update-mac-mini.sh
 source "$(dirname "$0")/utils/print.sh"
+source "$(dirname "$0")/utils/mac-mini.sh"
 
 # Say so whenever sudo stops for the admin password
 export SUDO_PROMPT="${bold}${yellow}Please enter your admin password, for sudo:${reset} "
@@ -16,21 +17,12 @@ export SUDO_PROMPT="${bold}${yellow}Please enter your admin password, for sudo:$
 # Codex and GitHub logins and the repos, explaining each. Safe to run again: it skips what's done, so run it again to add keys
 # or repos.
 #   ./setup-mac-mini.sh --lock-ssh   allows only key logins from the tailnet, done for you once both users have a key
-#   ./setup-mac-mini.sh --update     updates Homebrew packages and refreshes what they leave behind
-# The other manual steps are in README-mac-mini.md.
+# Updates are in update-mac-mini.sh. The other manual steps are in README-mac-mini.md.
 title "Mac mini setup"
 
 # Ask for it once, and keep sudo from asking again while the script waits for you
 sudo -v
 while kill -0 "$$" 2> /dev/null; do sudo -n true; sleep 60; done 2> /dev/null &
-
-# Let Mosh through the firewall, by the path of its current version
-allow_mosh() {
-  local mosh_server
-  mosh_server="$(readlink -f "$(brew --prefix)/bin/mosh-server")"
-  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$mosh_server"
-  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "$mosh_server"
-}
 
 # SSH with keys only, from the tailnet only
 lock_ssh() {
@@ -49,17 +41,9 @@ if [[ "$1" == "--lock-ssh" ]]; then
   exit
 fi
 
-# Install the Tailscale daemon that starts at boot, unless it's Homebrew's current one already: installing restarts
-# Tailscale, which can drop SSH sessions over it for a moment
-install_tailscaled() {
-  [ -e /Library/LaunchDaemons/com.tailscale.tailscaled.plist ] &&
-    cmp -s "$(brew --prefix)/bin/tailscaled" /usr/local/bin/tailscaled && return
-  sudo tailscaled install-system-daemon
-}
-
-# Run a command as agent, from / since it can't enter the private admin home
-as_agent() {
-  (cd / && sudo -H -u agent "$@")
+# Run a command as agent in its login context, where the services of its GUI session answer, like LaunchServices
+in_agent_session() {
+  (cd / && sudo launchctl asuser "$(id -u agent)" sudo -H -u agent "$@")
 }
 
 # Claude Code preferences kept in ~/.claude.json rather than settings.json, written under Claude's own lock: a
@@ -91,76 +75,6 @@ finally:
     os.rmdir(lock)
 PY
 }
-
-# Blender Lab's MCP server for agent's Claude and Codex, with its add-on in agent's Blender, which runs in the background
-# since the mini has no screen. Each Blender version keeps its own settings and add-ons, so --update copies and
-# installs them again
-blender_mcp_version=1.0.3
-agent_blender=/Users/agent/.local/share/blender/Blender.app
-install_blender_mcp() {
-  # Homebrew's Blender waits on a first-launch Gatekeeper prompt that nobody can click, and macOS keeps scripts from
-  # clearing it on apps in /Applications. So agent runs an APFS clone, which takes no space, with the flag cleared
-  # before its first launch, after which macOS locks it too; a new clone comes with each Blender version
-  local version config dir
-  version="$(plutil -extract CFBundleShortVersionString raw /Applications/Blender.app/Contents/Info.plist)"
-  if [ "$(as_agent plutil -extract CFBundleShortVersionString raw "$agent_blender/Contents/Info.plist" 2> /dev/null)" != "$version" ] ||
-    as_agent xattr -p com.apple.quarantine "$agent_blender" &> /dev/null; then
-    as_agent rm -rf "$agent_blender"
-    as_agent mkdir -p "${agent_blender%/*}"
-    as_agent /bin/cp -cR /Applications/Blender.app "$agent_blender" &&
-      as_agent xattr -dr com.apple.quarantine "$agent_blender"
-  fi
-  if ! as_agent test -x "$agent_blender/Contents/MacOS/Blender" ||
-    as_agent xattr -p com.apple.quarantine "$agent_blender" &> /dev/null; then
-    warn "Blender MCP skipped: agent's copy of Blender couldn't be made"
-    return
-  fi
-  # Its command, a script since Blender finds its files from the path it's started at
-  as_agent tee /Users/agent/.local/bin/blender > /dev/null <<EOF
-#!/bin/sh
-exec "$agent_blender/Contents/MacOS/Blender" "\$@"
-EOF
-  as_agent chmod 755 /Users/agent/.local/bin/blender
-
-  # Your Blender preferences, which enable the add-on, and startup file, read here since agent can't enter the admin home
-  config="/Users/agent/Library/Application Support/Blender/$(cut -d . -f 1,2 <<< "$version")/config"
-  as_agent mkdir -p "$config"
-  for file in startup.blend userpref.blend; do
-    as_agent tee "$config/$file" > /dev/null < "blender/$file"
-  done
-
-  dir="$(mktemp -d /tmp/blender-mcp.XXXXXX)"
-  chmod 755 "$dir"
-  curl -fsSL -o "$dir/mcp.zip" \
-    "https://projects.blender.org/lab/blender_mcp/releases/download/v$blender_mcp_version/mcp-$blender_mcp_version.zip" &&
-    chmod 644 "$dir/mcp.zip" &&
-    as_agent /Users/agent/.local/bin/blender --command extension install-file -r user_default --enable "$dir/mcp.zip" \
-      > /dev/null &&
-    as_agent zsh -lc "uv tool install --managed-python --quiet \
-      'git+https://projects.blender.org/lab/blender_mcp.git@v$blender_mcp_version#subdirectory=mcp'" &&
-    as_agent zsh -lc "~/.local/bin/claude mcp remove blender -s user &> /dev/null
-      ~/.local/bin/claude mcp add blender -s user -e BLENDER_PATH=$agent_blender/Contents/MacOS/Blender \
-        -- ~/.local/bin/blender-mcp" > /dev/null &&
-    as_agent zsh -lc "codex mcp add blender --env BLENDER_PATH=$agent_blender/Contents/MacOS/Blender \
-      -- ~/.local/bin/blender-mcp" > /dev/null &&
-    ok "Blender MCP $blender_mcp_version is ready for agent's Claude and Codex, from their next start" ||
-    warn "Blender MCP failed, see above: please run this script again"
-  rm -rf "$dir"
-}
-
-# Update, then re-allow Mosh and reinstall the Tailscale daemon, which brew upgrade leaves on the old version
-# Restarting Tailscale can drop SSH sessions over it for a moment, so run it in tmux
-if [[ "$1" == "--update" ]]; then
-  section "Homebrew update"
-  brew update && brew upgrade
-  section "Mosh and Tailscale"
-  allow_mosh
-  install_tailscaled
-  section "Blender MCP"
-  install_blender_mcp
-  [ -e /Library/LaunchDaemons/local.claude-cube.plist ] && ./setup-mac-mini-status-lamp.sh --update
-  exit
-fi
 
 # The mini's MagicDNS name, like mini.<tailnet>.ts.net
 tailnet_host() {
@@ -204,7 +118,7 @@ add_repo() {
   ' _ "$1"
 }
 
-# Install Homebrew packages, unless installed already: --update upgrades them
+# Install Homebrew packages, unless installed already: update-mac-mini.sh upgrades them
 brew_install() {
   for package in "$@"; do
     brew list "$package" &> /dev/null || brew install "$package"
@@ -255,14 +169,11 @@ killall Dock
 
 section "Packages"
 
-# Install tmux, the Tailscale daemon, Git LFS, and uv for the Blender MCP server
-brew_install tmux tailscale git-lfs uv
+# Install tmux, the Tailscale daemon, and uv for the Blender MCP server
+brew_install tmux tailscale uv
 
-# Install Codex, OpenAI's coding agent, for both users; --update upgrades it
+# Install Codex, OpenAI's coding agent, for both users; update-mac-mini.sh upgrades it
 brew list --cask codex &> /dev/null || brew install --cask codex
-
-# Git LFS's filters in ~/.gitconfig, set again each run since setup.sh replaces it
-git lfs install > /dev/null
 
 allow_mosh
 
@@ -285,9 +196,9 @@ EOF
   fi
 fi
 
-# Publish the dev servers on ports 5173–5180, one per repo, and their index on 5000, to the tailnet only, each at
+# Publish the dev servers on ports 5173–5199, one per repo, and their index on 5000, to the tailnet only, each at
 # https://<mini>:<port>
-for port in 5000 {5173..5180}; do
+for port in 5000 {5173..5199}; do
   sudo tailscale serve --bg --https="$port" "$port"
 done
 
@@ -408,19 +319,32 @@ sudo dseditgroup -o edit -a agent -t user _developer
 # Install Claude Code in its home, where it updates itself
 as_agent test -x /Users/agent/.local/bin/claude || as_agent bash -c 'cd ~ && curl -fsSL https://claude.ai/install.sh | bash'
 
-# Codex's default model, its login kept in a file, since agent has no keychain, and the bell when it needs you or
-# finishes, which turns its tab red like a chat's: always, since tmux doesn't tell it when its window is hidden.
-# Codex writes its own settings to the same file, so this sets only these keys, each in its table
+# Install np, which publishes npm packages, into Homebrew's prefix: agent can run what's there but not add to it
+command -v np > /dev/null || npm install --global np
+
+# Codex's default model, no sandbox, like Claude, since the sandbox hides the GPU, its login kept in a file, since
+# agent has no keychain, auto-review, which answers the approvals Codex asks for and blocks risky ones, a repo's
+# CLAUDE.md as its rules when it has no AGENTS.md, and the bell when it needs you or finishes, which turns its tab red like a chat's: always, since
+# tmux doesn't tell it when its window is hidden. The chat stays inline, in tmux's scrollback: Codex's full-screen view
+# takes the mouse and redraws a link under the pointer, so Tabby can lose the link and a click opens nothing. Codex
+# writes its own settings to the same file, so this sets only these keys, each in its table
 as_agent mkdir -p /Users/agent/.codex
 as_agent python3 -I - /Users/agent/.codex/config.toml <<'EOF' || warn "Codex settings skipped: ~/.codex/config.toml isn't valid TOML"
-import re, sys, tomllib
+import json, re, sys, tomllib
 from pathlib import Path
 
 path = Path(sys.argv[1])
 # Keys by table, "" for the top level
 settings = {
-    "": {"model": "gpt-6.3-astra", "cli_auth_credentials_store": "file"},
-    "tui": {"notification_method": "bel", "notification_condition": "always"},
+    "": {
+        "model": "gpt-6.3-astra",
+        "sandbox_mode": "danger-full-access",
+        "cli_auth_credentials_store": "file",
+        "approval_policy": "on-request",
+        "approvals_reviewer": "auto_review",
+        "project_doc_fallback_filenames": ["CLAUDE.md"],
+    },
+    "tui": {"notification_method": "bel", "notification_condition": "always", "fullscreen_transcript": False},
 }
 text = path.read_text() if path.exists() else ""
 tomllib.loads(text)
@@ -444,12 +368,59 @@ for table, values in settings.items():
     keys = re.compile(r"\s*(%s)\s*=" % "|".join(values))
     head = section[1][:1] if table else []
     body = [line for line in section[1][len(head):] if not keys.match(line)]
-    section[1] = head + [f'{key} = "{value}"' for key, value in values.items()] + body
+    section[1] = head + [f"{key} = {json.dumps(value)}" for key, value in values.items()] + body
 
 new = "\n".join(line for _, lines in sections for line in lines) + "\n"
 tomllib.loads(new)
 path.write_text(new)
 EOF
+
+# agent's default browser is a hidden app that drops every link, so a link Codex opens itself never opens in Safari on
+# the mini, where nobody sees it: a link you click opens where the terminal you click in runs, as in Claude
+no_browser="/Users/agent/Applications/No Browser.app"
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+default_browser() {
+  in_agent_session osascript -l JavaScript -e 'ObjC.import("AppKit")
+const app = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"))
+app.isNil() ? "" : app.path.js' 2> /dev/null
+}
+as_agent mkdir -p /Users/agent/Applications
+as_agent rm -rf "$no_browser"
+if as_agent osacompile -o "$no_browser" -e 'on open location theURL' -e 'end open location' \
+  -e 'on open theItems' -e 'end open' 2> /dev/null; then
+  as_agent plutil -replace CFBundleIdentifier -string local.no-browser "$no_browser/Contents/Info.plist"
+  as_agent plutil -replace LSUIElement -bool true "$no_browser/Contents/Info.plist"
+  as_agent plutil -replace CFBundleURLTypes -json \
+    '[{"CFBundleURLName": "Web links", "CFBundleURLSchemes": ["http", "https"]}]' "$no_browser/Contents/Info.plist"
+  as_agent codesign --force --sign - "$no_browser" 2> /dev/null
+  # macOS asks on the screen before an app becomes the default browser, so this writes the choice to LaunchServices'
+  # settings instead, which agent's lsd reads when it restarts
+  if [ "$(default_browser)" != "$no_browser" ]; then
+    domain=com.apple.LaunchServices/com.apple.launchservices.secure
+    handlers=$(mktemp)
+    if in_agent_session defaults export $domain - | python3 -I -c '
+import plistlib, sys, time
+prefs = plistlib.loads(sys.stdin.buffer.read())
+handlers = [h for h in prefs.get("LSHandlers", []) if h.get("LSHandlerURLScheme") not in ("http", "https")]
+for scheme in ("http", "https"):
+    handlers.append({"LSHandlerURLScheme": scheme, "LSHandlerRoleAll": "local.no-browser",
+                     "LSHandlerPreferredVersions": {"LSHandlerRoleAll": "-"},
+                     "LSHandlerModificationDate": int(time.time() - 978307200)})
+prefs["LSHandlers"] = handlers
+sys.stdout.buffer.write(plistlib.dumps(prefs))' > "$handlers"; then
+      in_agent_session defaults import $domain - < "$handlers"
+      sudo pkill -U "$(id -u agent)" -x lsd
+    fi
+    rm -f "$handlers"
+  fi
+  in_agent_session "$lsregister" -f "$no_browser"
+fi
+if [ "$(default_browser)" = "$no_browser" ]; then
+  ok "Links that agent's programs open, like Codex, go nowhere on the mini"
+else
+  warn "agent's default browser is still Safari, so a link Codex opens itself opens there, on the mini: run this script
+  again once agent is logged in on the mini"
+fi
 
 # The same dotfiles as the admin
 for file in .zshrc .vimrc .gitconfig .gitignore; do
@@ -578,16 +549,15 @@ bind-key -N "Close this window" -n C-w kill-window
 bind-key -N "Previous tab" -n C-M-Left previous-window
 bind-key -N "Next tab" -n C-M-Right next-window
 
-# Ctrl-b w, n and p: nothing, instead of tmux's window list and next and previous window
+# Ctrl-b w, n, p and r: nothing, instead of tmux's window list, next and previous window, and redraw
 unbind-key w
 unbind-key n
 unbind-key p
+unbind-key r
 
-# Ctrl-a: to the program in the window
+# Ctrl-a and Ctrl-f: to the program in the window
 unbind-key -n C-a
-
-# Ctrl-f: fit the window to this device, like Ctrl-b r
-bind-key -N "Fit the window to this device" -n C-f refresh-client
+unbind-key -n C-f
 EOF
 tmux_selection | as_agent tee -a /Users/agent/.tmux.conf > /dev/null
 
@@ -633,8 +603,8 @@ start main claude ~/Code "$HOME/.local/bin/claude -n main"
 # Codex in the tab beside it, once agent is logged in to it
 codex login status &> /dev/null && start main codex ~/Code codex
 
-# The dev servers run in the session servers, out of the tabs. Its window index lists them at https://<mini>:5000,
-# and moves there those opened among the tabs
+# The dev servers and long jobs run in the session servers, out of the tabs. Its window index lists the servers at
+# https://<mini>:5000, and moves there those opened among the tabs
 start servers index ~ "node ~/servers-index.mjs"
 # Repos whose dev server is kept running
 serve=(vibecoding-playground)
@@ -646,7 +616,7 @@ for dir in ~/Code/*(/N); do
 done
 EOF
 
-# Claude Code settings, adding the ones missing and keeping what's set, instructions and preferences
+# Claude Code settings: Opus as the default model, the others added when missing, instructions and preferences
 as_agent mkdir -p /Users/agent/.claude
 as_agent python3 -I - <<'PY'
 import json, os
@@ -672,6 +642,7 @@ def add_missing(target, values):
             target.setdefault(key, value)
 
 add_missing(settings, defaults)
+settings['model'] = 'opus'
 
 # The trust of ~/Code at every start, beside the lamp's hooks
 start = settings.setdefault('hooks', {}).setdefault('SessionStart', [])
@@ -682,6 +653,8 @@ with open(path, 'w') as f:
     f.write('\n')
 PY
 printf "%s\n" "$claude_md" | as_agent tee /Users/agent/.claude/CLAUDE.md > /dev/null
+# The same rules for Codex, which reads AGENTS.md
+as_agent ln -sfn /Users/agent/.claude/CLAUDE.md /Users/agent/.codex/AGENTS.md
 claude_prefs as_agent
 
 
@@ -709,6 +682,19 @@ sudo tee "/Library/Application Support/ClaudeCode/managed-settings.json" > /dev/
 EOF
 sudo chown root:wheel "/Library/Application Support/ClaudeCode/managed-settings.json"
 sudo chmod 644 "/Library/Application Support/ClaudeCode/managed-settings.json"
+
+# No machine-wide Codex rules: any that keep its sandbox on, or keep commands from reading files, which only the
+# sandbox can enforce, would hide the GPU. A Codex started under them keeps its sandbox, so agent's restarts: its
+# background server stops, and its window starts a new Codex, which starts the server again
+if [ -e /etc/codex/requirements.toml ]; then
+  sudo rm -f /etc/codex/requirements.toml
+  sudo rmdir /etc/codex 2> /dev/null
+  if pgrep -U agent -x codex > /dev/null; then
+    as_agent zsh -lc 'codex app-server daemon stop' &> /dev/null
+    as_agent zsh -lc "tmux respawn-window -k -t '=main:codex'" &> /dev/null
+    ok "Restarted agent's Codex without its sandbox: /resume picks up its last thread"
+  fi
+fi
 
 # Run mini-up.sh as agent at every boot and every 3 minutes, so what stops comes back. It starts as root to enter
 # agent's login context, where tmux and its chats reach the services of agent's GUI session, like gputoolsserviced

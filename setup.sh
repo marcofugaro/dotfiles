@@ -63,8 +63,28 @@ brew_install node diff-so-fancy tree gh ghostscript bat
 # Install Mosh, which the MacBook connects to the mini with
 brew_install mosh
 
+# Install Git LFS, whose filters, set under Dotfiles, make clone and pull download LFS files
+brew_install git-lfs
+
 # Install npm global commands
 command -v fkill > /dev/null || npm install --global fkill-cli
+
+# Install the KTX tools, like toktx, unless installed already: Khronos ships them only as a package, into /usr/local
+if [ ! -x /usr/local/bin/toktx ]; then
+  ktx_dir="$(mktemp -d)"
+  ktx_url="$(curl -fsSL https://api.github.com/repos/KhronosGroup/KTX-Software/releases/latest |
+    grep -o "https://[^\"]*-Darwin-$(uname -m)\.pkg")"
+  curl -fsSL -o "$ktx_dir/ktx.pkg" "$ktx_url" && sudo installer -pkg "$ktx_dir/ktx.pkg" -target /
+  rm -rf "$ktx_dir"
+fi
+
+
+section "GPU lock"
+
+# The machine-wide GPU lock, run as gpu-lock; each repo's scripts/gpu-lock.js loads it
+sudo install -d /usr/local/lib/gpu-lock /usr/local/bin
+sudo install -m 755 gpu-lock/gpu-lock.mjs /usr/local/lib/gpu-lock/gpu-lock.mjs
+sudo ln -sf /usr/local/lib/gpu-lock/gpu-lock.mjs /usr/local/bin/gpu-lock
 
 
 section "Blender"
@@ -138,6 +158,9 @@ cp .zshrc ~
 cp .vimrc ~
 cp .gitignore ~
 cp .gitconfig ~
+
+# Git LFS's filters in ~/.gitconfig, set again each run since the line above replaces it
+git lfs install > /dev/null
 
 # Install zsh plugins
 [ -d ~/.zsh/zsh-shift-select ] || git clone --depth 1 https://github.com/jirutka/zsh-shift-select.git ~/.zsh/zsh-shift-select
